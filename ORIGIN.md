@@ -1,0 +1,93 @@
+# Origem
+
+Este projeto começou como cópia do Ounce2NX:
+
+- **Repositório:** https://github.com/traumzip/Ounce2NX
+- **Commit:** `d42c9c46c54e927bdc6679576cc318cc84638acb`, a árvore copiada
+  por `git archive`, sem o histórico.
+- **Licença:** MIT, "Copyright (c) 2026 Ounce2NX contributors", mantida em
+  [LICENSE](LICENSE). Os avisos de copyright dos arquivos e de
+  `third_party/` foram mantidos.
+
+Daqui em diante o código é deste projeto. Correções do original são trazidas
+à mão.
+
+## O que ficou de fora
+
+- **App desktop:** `src/gui/`, `tools/engine/` (`o2n_engine.py`,
+  `o2n_fetch.py`) e `docs/gui.md`.
+- **Scripts do app desktop e das releases:** `scripts/build-gui.sh`,
+  `fetch-pfd.sh`, `fetch-fonts.sh`, `build-appimage.sh`, `test-appimage.sh`,
+  `build-toolkit.py` e `release-notes.sh`.
+- **CI:** `.github/`.
+- **Perfis de jogo:** `games/bananza`, `fast-fusion`, `mariotennis`,
+  `mewgenics` e `pokopia`, com os `custom_shaders` deles.
+- **Só do app desktop ou do AppImage:** `third_party/stb/` (o conversor de
+  ícones do app) e os textos de licença `SDL2-libm.txt`, `SDL2-qsort.txt`,
+  `libfuse-LGPL-2.1.txt`, `lz4-library.txt`, `musl.txt`, `squashfuse.txt`,
+  `type2-runtime.txt`, `zlib.txt`, `zstd.txt` e `python/`.
+- O `README.md` original, trocado por um novo em pt-BR.
+
+O `CHANGELOG.md` é o histórico do Ounce2NX até a 0.1.6, mantido como está.
+
+## O que mudou
+
+- **`Makefile`:**
+  - sem o alvo `gui`;
+  - `external/pybin` no `PATH` e a variável `PYTHON`, porque o GNU Make 3.81
+    do macOS ignora o `PATH` exportado em comandos simples;
+  - `check-cave` aceita a lista vazia;
+  - alvos novos `dev-tools`, `test`, `lint`, `format` e `format-check`.
+- **`app/Makefile`:** grava e lê o arquivo `uam-kind` com `$(shell ...)` em
+  vez de `$(file ...)`, que o GNU Make 3.81 do macOS não tem (o build do
+  runtime parava com `No rule to make target 'uam-kind'`).
+- **`scripts/env.sh`:** escolhe o `python3.N` mais novo (N de 20 a 10)
+  quando o `python3` é mais antigo que o 3.10 e o liga em
+  `external/pybin/python3`.
+- **`scripts/bootstrap.sh`:**
+  - recusa Python mais antigo que o 3.10;
+  - compila o hacBrewPack em qualquer sistema, não só no Linux;
+  - não lista mais o meson entre as ferramentas que faltam.
+- **`scripts/check-public-tree.sh`:** no macOS passava sem verificar. Agora
+  usa `stat -f` como reserva, monta o padrão de title ID com `awk` e separa
+  os nomes com `grep --null`. No modo git, lê os nomes com `git ls-files -z`:
+  antes, nomes com acento vinham entre aspas e escapavam das checagens.
+- **`scripts/build-hacbrewpack.sh`:** `sha256sum` ou `shasum`, `sed` sem
+  `-i`, núcleos por `getconf` e a checagem com `nm` aceita o `_` dos
+  símbolos do macOS.
+- **`scripts/build-shader-tools.sh`:**
+  - hash portátil;
+  - meson, mako e setuptools num venv próprio, `external/build-venv`
+    (`tools/shaders/build-requirements.txt`), porque o uam ainda usa
+    `distutils`;
+  - exige bison 3 ou mais novo e usa o do Homebrew quando o do sistema é
+    antigo;
+  - o RID do macOS no modo `O2N_XLATE_SELF_CONTAINED=1`. Esse modo ainda não
+    funciona no macOS com o .NET do Homebrew: o script não acha os textos de
+    licença do .NET.
+- **`tools/shaders/o2n_shbuild.py`:** mede a memória livre no macOS com
+  `vm_stat`; antes ficava sem limite. Com menos de 2 GiB livres, o limite dos
+  compiles virava negativo, ou seja, nenhum limite; agora roda um compile por
+  vez (`compile_budget`).
+- **`scripts/collect-licenses.py` e `third_party/licenses/`:** só as partes
+  `settings`, `runtime` e `tools`. A parte `tools` só funciona depois de um
+  build self-contained do tradutor, que traz as licenças do .NET.
+- **Docs:** sem as partes do app desktop, do AppImage, das releases e do
+  WSL2, com os requisitos do macOS. Os docs herdados continuam em inglês.
+- **Novos:** `README.md`, `CLAUDE.md` e este arquivo, em pt-BR;
+  `pyproject.toml` (ruff), `requirements-dev.txt`, `tests/` (`unittest`) e
+  `tools/shaders/build-requirements.txt`. O `.gitignore` ganhou
+  `.ruff_cache/` e `tasks/`.
+
+## O que continua como no original
+
+- Os nomes internos: `o2n_*`, `Ounce2NX.nro`, `/switch/ounce2nx/` no
+  cartão SD.
+- Comentários e docstrings do código herdado não foram mexidos, com uma
+  exceção: em `scripts/collect-licenses.py`, o docstring e o comentário da
+  seção do borealis perderam o app desktop e o AppImage junto com as partes
+  removidas. Outros ainda citam o app desktop, o AppImage ou scripts que
+  saíram (por exemplo,
+  `scripts/build-hacbrewpack.sh`, `scripts/build-shader-tools.sh`,
+  `tools/shaders/o2n_shbuild.py`, `tools/host/o2n_shpack.py`,
+  `tools/shaders/requirements.txt` e o `.gitignore`).
