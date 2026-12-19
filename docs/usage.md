@@ -90,6 +90,10 @@ this takes depend on the game. Keep the outputs outside the checkout.
        <dump>/updates/<version>/exefs <dump>/updates/<version>/romfs <extract dir>
    ```
 
+   Unreal Engine 5 games that keep their files in IoStore containers
+   (`.utoc` and `.ucas`) need `ooz` to read them (`make ooz`, part of
+   `make shader-tools`).
+
    With DLC, put `--romfs dlc<index>=<dump>/dlc/<id>/<version>/romfs`
    before the folders for each one (`dlc2` for an ID ending in `002`), so a
    DLC turned on later needs no new pack.

@@ -52,7 +52,12 @@ Where the shaders are looked for:
     and code sections) as well as embedded GLSLC outputs and BNSH files;
   - Unreal Engine .pak archives (versions 10 and 11): uncompressed v2
     .ushaderbytecode shader archives, decompressing LZ4 entries and reading
-    LSLGS* NVN2, GLSLC and BNSH shaders.
+    LSLGS* NVN2, GLSLC and BNSH shaders;
+  - Unreal Engine 5 IoStore containers (.utoc, versions 3 to 8, with their
+    .ucas partitions): the shader libraries (FIoStoreShaderCodeArchive
+    version 1) and their shader groups, decompressed with Oodle
+    (tools/shaders/o2n_oodle.py, make ooz); each record read like a .pak
+    shader entry. A container's .ucas is not read as plain data.
 An archive of these two engines whose file table cannot be read (encrypted,
 or another version) is read as plain data, like any other file; the summary
 says why.
@@ -82,6 +87,8 @@ from typing import NamedTuple
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import o2n_cra  # noqa: E402
+import o2n_iostore  # noqa: E402
+import o2n_oodle  # noqa: E402
 
 CTL_MAGIC = bytes.fromhex("34127698")
 GLSLC_MAGIC = b"\x91\x68\x86\x19"
@@ -1221,7 +1228,53 @@ def archive_shaders(d, head, label, found):
     return True
 
 
+def iostore_shaders(path, label, found):
+    try:
+        container = o2n_iostore.Container(path)
+    except ValueError as e:
+        found.skipped[str(e)] += 1
+        return
+    with container:
+        for chunk in container.chunks_of_type(o2n_iostore.CHUNK_SHADER_LIBRARY):
+            try:
+                library = o2n_iostore.parse_shader_library(container.read(chunk))
+            except ValueError as e:
+                found.skipped[str(e)] += 1
+                continue
+            for r in o2n_iostore.library_records(container, library):
+                if isinstance(r, str):
+                    found.skipped[r] += 1
+                    continue
+                shader, _frequency, record = r
+                where = "%s#%d[%d]" % (label, chunk, shader)
+                lslgsc_shader(record, where, found)
+                if GLSLC_MAGIC in record or BNSH_MAGIC in record:
+                    scan_blob(record, where, found)
+
+
+def iostore_partner(path):
+    if not path.lower().endswith(".ucas"):
+        return None
+    for base in (path[:-5], re.sub(r"_s\d+$", "", path[:-5])):
+        if os.path.isfile(base + ".utoc"):
+            return base + ".utoc"
+    return None
+
+
+def iostore_size(path):
+    size, n = os.path.getsize(path), 1
+    while True:
+        part = o2n_iostore.partition_paths(path, n)[-1]
+        if not os.path.isfile(part):
+            return size
+        size += os.path.getsize(part)
+        n += 1
+
+
 def scan_one(path, label, found):
+    if path.lower().endswith(".utoc"):
+        iostore_shaders(path, label, found)
+        return
     if label == "main":
         scan_blob(nso_image(path), "main", found)
         return
@@ -1307,8 +1360,13 @@ def main():
     jobs = [(main_nso, "main", None, 0)]
     jobs += [(n, "nro:" + os.path.basename(n), None, os.path.getsize(n)) for n in nros]
     skipped = collections.Counter()
+    utocs = []
     for p, r in files:
-        if p in indexes:
+        if p in indexes or iostore_partner(p):
+            continue
+        if p.lower().endswith(".utoc"):
+            utocs.append(r)
+            jobs.append((p, r, None, iostore_size(p)))
             continue
         with open(p, "rb") as f:
             head = f.read(4)
@@ -1334,6 +1392,9 @@ def main():
                 jobs += uj
                 continue
         jobs.append((p, r, None, sz))
+    if utocs and not os.access(o2n_oodle.OOZ, os.X_OK):
+        sys.exit("o2n_shextract: %s is an IoStore container; reading it needs "
+                 "external/bin/ooz: run make ooz (or make shader-tools)" % utocs[0])
     # Largest first, so one long file does not run alone at the end.
     jobs[1:] = sorted(jobs[1:], key=lambda j: -j[3])
     parts = os.path.join(out, "parts")

@@ -75,6 +75,10 @@ O `CHANGELOG.md` é o histórico do Ounce2NX até a 0.1.6, mantido como está.
   `vm_stat`; antes ficava sem limite. Com menos de 2 GiB livres, o limite dos
   compiles virava negativo, ou seja, nenhum limite; agora roda um compile por
   vez (`compile_budget`).
+- **`tools/shaders/o2n_shextract.py`:** lê os shaders dos contêineres IoStore
+  da Unreal Engine 5 (`.utoc` com `.ucas`) pelo `tools/shaders/o2n_iostore.py`,
+  novo, e para antes de começar quando falta o `external/bin/ooz`. O `.ucas`
+  desses contêineres deixa de ser lido como dado bruto.
 - **`scripts/collect-licenses.py` e `third_party/licenses/`:** só as partes
   `settings`, `runtime` e `tools`. A parte `tools` só funciona depois de um
   build self-contained do tradutor, que traz as licenças do .NET.
@@ -89,10 +93,16 @@ O `CHANGELOG.md` é o histórico do Ounce2NX até a 0.1.6, mantido como está.
 
 - Os nomes internos: `o2n_*`, `Ounce2NX.nro`, `/switch/ounce2nx/` no
   cartão SD.
-- Comentários e docstrings do código herdado não foram mexidos, com uma
-  exceção: em `scripts/collect-licenses.py`, o docstring e o comentário da
-  seção do borealis perderam o app desktop e o AppImage junto com as partes
-  removidas, e o docstring ganhou o ooz. Outros ainda citam o app desktop, o AppImage ou scripts que
+- Comentários e docstrings do código herdado não foram mexidos, com duas
+  exceções:
+  - em `scripts/collect-licenses.py`, o docstring e o comentário da seção do
+    borealis perderam o app desktop e o AppImage junto com as partes
+    removidas, e o docstring ganhou o ooz;
+  - o docstring do `tools/shaders/o2n_shextract.py` ganhou o item dos
+    contêineres IoStore, e o item do `.pak` passou a terminar em ponto e
+    vírgula.
+
+  Outros ainda citam o app desktop, o AppImage ou scripts que
   saíram (por exemplo,
   `scripts/build-hacbrewpack.sh`, `scripts/build-shader-tools.sh`,
   `tools/shaders/o2n_shbuild.py`, `tools/host/o2n_shpack.py`,

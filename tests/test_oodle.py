@@ -71,6 +71,14 @@ class OodleTest(unittest.TestCase):
         with self.assertRaisesRegex(o2n_oodle.OodleError, "3 bytes, expected 4"):
             o2n_oodle.decompress(b"x", 4, ooz=ooz)
 
+    def test_unrunnable_binary_raises_oodle_error(self):
+        path = Path(self.tmp.name) / "fake bin" / "ooz"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("not a program\n")
+        path.chmod(0o755)
+        with self.assertRaisesRegex(o2n_oodle.OodleError, "cannot run ooz"):
+            o2n_oodle.decompress(b"x", 4, ooz=str(path))
+
     def test_hung_ooz_raises_timeout(self):
         ooz = self.stub("exec /bin/sleep 5")
         with mock.patch.object(o2n_oodle, "TIMEOUT", 0.5):

@@ -52,7 +52,7 @@ check-cave:
 check-public:
 	./scripts/check-public-tree.sh
 
-FORMAT_PATHS := tests tools/shaders/o2n_oodle.py
+FORMAT_PATHS := tests tools/shaders/o2n_oodle.py tools/shaders/o2n_iostore.py
 
 dev-tools:
 	"$(PYTHON)" -m venv external/dev-venv

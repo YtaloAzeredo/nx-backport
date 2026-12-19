@@ -20,15 +20,17 @@ def decompress(data: bytes, size: int, ooz: str = OOZ) -> bytes:
         return b""
     if not (os.path.isfile(ooz) and os.access(ooz, os.X_OK)):
         raise OodleError("ooz not found at %s: run make ooz" % ooz)
-    with tempfile.TemporaryDirectory(prefix="o2n-ooz-") as tmp:
-        path = os.path.join(tmp, "block.ooz")
-        with open(path, "wb") as f:
-            f.write(struct.pack("<Q", size))
-            f.write(data)
-        try:
+    try:
+        with tempfile.TemporaryDirectory(prefix="o2n-ooz-") as tmp:
+            path = os.path.join(tmp, "block.ooz")
+            with open(path, "wb") as f:
+                f.write(struct.pack("<Q", size))
+                f.write(data)
             out = subprocess.run([ooz, "-c", "-q", path], capture_output=True, timeout=TIMEOUT)
-        except subprocess.TimeoutExpired:
-            raise OodleError("ooz timed out after %s s" % TIMEOUT) from None
+    except subprocess.TimeoutExpired:
+        raise OodleError("ooz timed out after %s s" % TIMEOUT) from None
+    except OSError as e:
+        raise OodleError("cannot run ooz at %s: %s" % (ooz, e)) from None
     if out.returncode != 0:
         message = out.stderr.decode("utf-8", errors="replace").strip()
         raise OodleError("ooz failed (exit %d): %s" % (out.returncode, message))
