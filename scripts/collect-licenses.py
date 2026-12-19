@@ -8,8 +8,8 @@ usage: scripts/collect-licenses.py PART... --out DIR
 
   settings   the settings app (Ounce2NX.nro)
   runtime    the game runtime (o2n-game.nso)
-  tools      the prebuilt tools: hacBrewPack, npdmtool, nacptool, uam and
-             the shader translator
+  tools      the prebuilt tools: hacBrewPack, npdmtool, nacptool, uam, ooz
+             and the shader translator
 
 Fails when a text is missing. --check-runtime-map fails when the runtime's
 link map holds a library this table does not list.
@@ -119,6 +119,12 @@ PARTS = [
     ("uam, with Mesa's code (Ounce2NX's build: tools/shaders/uam/o2n-uam.patch)", "git:external/uam-src",
      "Zlib (uam), MIT (Mesa)", "https://github.com/devkitPro/uam", ("tools",),
      {"uam.txt": "external/uam-src/LICENSE"}, ""),
+    ("ooz (Oodle decompressor: Kraken, Mermaid, Selkie, Leviathan, LZNA, Bitknit)",
+     "9d588d4884be (ryandrake08's fork of powzix/ooz)", "GPL-3.0-or-later",
+     "https://github.com/ryandrake08/ooz", ("tools",),
+     {"ooz.txt": "third_party/ooz/COPYING"},
+     "Its source, with this project's changes: third_party/ooz. Built as its own program, "
+     "external/bin/ooz, which the shader extractor runs."),
     ("Ryujinx shader translator (Ryujinx.Graphics.Shader, Ryujinx.Common, Spv.Generator)",
      "1.3.2, as nxnative 4258c22a carries it", "MIT", "", ("tools",),
      {"Ryujinx.txt": RYU + "LICENSE.txt", "Spv.Generator.txt": RYU + "src/Spv.Generator/LICENSE"}, ""),

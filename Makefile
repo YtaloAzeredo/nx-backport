@@ -9,7 +9,7 @@ export DEVKITA64
 export PATH := $(CURDIR)/external/pybin:$(DEVKITPRO)/tools/bin:$(DEVKITPRO)/devkitA64/bin:$(PATH)
 PYTHON := $(or $(shell PATH="$(PATH)" command -v python3),python3)
 
-.PHONY: all app game shader-tools check-cave check-public dev-tools test lint format format-check clean
+.PHONY: all app game ooz shader-tools check-cave check-public dev-tools test lint format format-check clean
 
 all: app
 
@@ -25,10 +25,20 @@ game: app
 	@if [ -z "$(PROFILE)" ]; then echo "game: set PROFILE=games/<folder> (a game profile, docs/profile.md)"; exit 2; fi
 	python3 -I scripts/pack-game.py pack "$(PROFILE)"
 
+HOST_CXX ?= c++
+OOZ_SRC := $(wildcard third_party/ooz/*.cpp)
+OOZ_HDR := $(wildcard third_party/ooz/*.h)
+
+ooz: external/bin/ooz
+
+external/bin/ooz: $(OOZ_SRC) $(OOZ_HDR)
+	mkdir -p external/bin
+	$(HOST_CXX) -O2 -o $@ $(OOZ_SRC)
+
 # The offline shader tools under external/ (uam with Ounce2NX's patch, the
 # translator, Python for the extractor): needs meson, ninja, mako and the
 # .NET 10 SDK. See docs/building.md.
-shader-tools:
+shader-tools: ooz
 	./scripts/build-shader-tools.sh
 
 # The profiles' cave code (games/*/asm) against the .ini files
@@ -42,13 +52,13 @@ check-cave:
 check-public:
 	./scripts/check-public-tree.sh
 
-FORMAT_PATHS := tests
+FORMAT_PATHS := tests tools/shaders/o2n_oodle.py
 
 dev-tools:
 	"$(PYTHON)" -m venv external/dev-venv
 	external/dev-venv/bin/python3 -m pip install -r requirements-dev.txt
 
-test:
+test: ooz
 	"$(PYTHON)" -I -m unittest discover -s tests -t . -v
 	@if [ -f external/xlate/o2n_xlate.dll ]; then dotnet external/xlate/o2n_xlate.dll selftest; \
 	else echo "test: translator selftest skipped (make shader-tools)"; fi

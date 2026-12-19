@@ -12,6 +12,12 @@ Este projeto começou como cópia do Ounce2NX:
 Daqui em diante o código é deste projeto. Correções do original são trazidas
 à mão.
 
+## Outras origens
+
+- **ooz:** `third_party/ooz`, de https://github.com/ryandrake08/ooz no commit
+  `9d588d4884be2047ea5c80a324a75f1aa11e6e10`, sob GPL-3.0. Origem, licença e
+  mudanças estão em [third_party/ooz/README.md](third_party/ooz/README.md).
+
 ## O que ficou de fora
 
 - **App desktop:** `src/gui/`, `tools/engine/` (`o2n_engine.py`,
@@ -86,7 +92,7 @@ O `CHANGELOG.md` é o histórico do Ounce2NX até a 0.1.6, mantido como está.
 - Comentários e docstrings do código herdado não foram mexidos, com uma
   exceção: em `scripts/collect-licenses.py`, o docstring e o comentário da
   seção do borealis perderam o app desktop e o AppImage junto com as partes
-  removidas. Outros ainda citam o app desktop, o AppImage ou scripts que
+  removidas, e o docstring ganhou o ooz. Outros ainda citam o app desktop, o AppImage ou scripts que
   saíram (por exemplo,
   `scripts/build-hacbrewpack.sh`, `scripts/build-shader-tools.sh`,
   `tools/shaders/o2n_shbuild.py`, `tools/host/o2n_shpack.py`,

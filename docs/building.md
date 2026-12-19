@@ -40,7 +40,8 @@ without it they stay off. Then edit `.env`:
 | Command | Result |
 |---|---|
 | `make` | `build/o2n-game.nso` (the runtime) and `build/Ounce2NX.nro` (the settings app). The runtime's log names it by its build ID, so titles need building again only when its code changed |
-| `make shader-tools` | uam with Ounce2NX's patch, the shader translator and the extractor's Python, under `external/` |
+| `make shader-tools` | ooz, uam with Ounce2NX's patch, the shader translator and the extractor's Python, under `external/` |
+| `make ooz` | the Oodle decompressor, `external/bin/ooz`, built from `third_party/ooz` with the system's C++ compiler (`make shader-tools` and `make test` build it too) |
 | `make game PROFILE=games/<folder>` | one game's title, `build/games/<Name>.nsp` |
 | `make check-cave` | checks that a profile's cave code (`games/*/asm`) matches its patch files |
 | `make check-public` | checks the tree for keys, game files and local paths |

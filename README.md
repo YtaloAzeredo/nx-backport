@@ -36,6 +36,8 @@ Ainda não há perfis. O primeiro será o Orbitals, em `games/orbitals`.
   testado neste projeto.
 - **devkitPro:** em `/opt/devkitpro`, com os pacotes `switch-dev`, `deko3d`,
   `uam` e `switch-glm`.
+- **Compilador:** um compilador C/C++ (no macOS, as Command Line Tools do
+  Xcode).
 - **Ferramentas:** git, make, cmake, ninja, curl, Python 3.10 ou mais novo,
   bison 3 ou mais novo, flex e o .NET 10 SDK. O meson e o mako vão num venv
   em `external/`, sem instalação à parte.
@@ -89,7 +91,8 @@ O `.env` (criado a partir do `.env.example`, fora do git):
 | Comando | O que faz |
 |---|---|
 | `make` | runtime (`build/o2n-game.nso`) e app de configurações (`build/Ounce2NX.nro`) |
-| `make shader-tools` | uam do projeto, tradutor de shaders e o Python do extrator, em `external/` |
+| `make shader-tools` | `ooz`, uam do projeto, tradutor de shaders e o Python do extrator, em `external/` |
+| `make ooz` | o descompressor Oodle (`ooz`), em `external/bin/ooz`; o `make shader-tools` e o `make test` já o compilam |
 | `make game PROFILE=games/<pasta>` | o título de um jogo, `build/games/<Nome>.nsp` (precisa das `prod.keys`) |
 | `make dev-tools` | o ruff, em `external/dev-venv` |
 | `make test` | os testes Python e, se o tradutor estiver compilado, o autoteste dele |
@@ -156,8 +159,16 @@ Os do Ounce2NX, de onde vem o código:
   [Mbed TLS](https://github.com/Mbed-TLS/mbedtls): empacotamento do NSP
 - O runtime do .NET, no tradutor de shaders
 
+Deste projeto:
+
+- [ooz](https://github.com/ryandrake08/ooz), do ooz de Powzix: descompressão
+  Oodle dos shaders de jogos em Unreal Engine 5
+
 Textos de licença: [docs/licences.md](docs/licences.md).
 
 ## Licença
 
 MIT, ver [LICENSE](LICENSE). A origem do código está em [ORIGIN.md](ORIGIN.md).
+
+O `ooz`, em `third_party/ooz`, é GPL-3.0. Ele é compilado como programa à parte
+(`external/bin/ooz`), que o extrator de shaders roda como outro processo.

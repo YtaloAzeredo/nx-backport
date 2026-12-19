@@ -25,15 +25,19 @@ Texts that no fetched source carries as a file of its own are in
   (Apache-2.0) with the libraries it carries (nanovg, yoga, {fmt}, tweeny,
   TinyXML-2, GLM, stb and others).
 - The tools: hacBrewPack (GPL-2.0) with Mbed TLS 2.16.12, npdmtool and
-  nacptool (ISC), uam (zlib) with Mesa code (MIT), and the shader translator
-  (Ryujinx's library and nxnative's additions, MIT) with the .NET runtime
-  (MIT).
+  nacptool (ISC), uam (zlib) with Mesa code (MIT), ooz (GPL-3.0-or-later), and
+  the shader translator (Ryujinx's library and nxnative's additions, MIT) with
+  the .NET runtime (MIT).
 
 ## Source that goes with them
 
 - hacBrewPack (GPL-2.0): `scripts/build-hacbrewpack.sh` fetches its source
   at a fixed commit and the Mbed TLS archive into `external/`. No binary of
   it is distributed.
+- ooz (GPL-3.0-or-later): `third_party/ooz`, with this project's changes
+  listed in its [README](../third_party/ooz/README.md). It is built as its own
+  program, `external/bin/ooz`, which the shader extractor runs; nothing else
+  links it.
 - This project: this repository.
 
 ## Choices made

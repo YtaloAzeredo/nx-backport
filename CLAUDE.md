@@ -9,6 +9,8 @@ Jogos de Switch 2 no Switch 1, só por linha de comando. Cópia do Ounce2NX
   borealis (`src/`, `app/Makefile`, `scripts/build-settings.sh`).
 - Ferramentas do PC: Python 3.10 ou mais novo (`scripts/`, `tools/host`,
   `tools/shaders`), .NET 10 (`tools/shaders/xlate`), uam com meson.
+- Descompressor Oodle: ooz (C++, GPL-3.0) em `third_party/ooz`, programa à
+  parte (`external/bin/ooz`).
 - Testes: `unittest` em `tests/`. Lint e formatação: ruff (`pyproject.toml`).
 
 ## Comandos
@@ -17,7 +19,8 @@ Jogos de Switch 2 no Switch 1, só por linha de comando. Cópia do Ounce2NX
 ./scripts/bootstrap.sh              # primeira vez: confere, cria .env e compila
 source scripts/env.sh               # em cada terminal novo
 make                                # runtime e app de configurações
-make shader-tools                   # uam, tradutor e Python do extrator
+make shader-tools                   # ooz, uam, tradutor e Python do extrator
+make ooz                            # descompressor Oodle em external/bin/ooz
 make game PROFILE=games/<pasta>     # o título de um jogo
 make dev-tools                      # ruff em external/dev-venv
 make test                           # testes Python e autoteste do tradutor

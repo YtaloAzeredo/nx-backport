@@ -18,6 +18,7 @@ class MakefilePythonTest(unittest.TestCase):
         self.fake.mkdir()
         self.tools = make_tool_dir(base / "tools", ["make", "bash"])
         self.env = {"PATH": "%s:%s" % (self.fake, self.tools), "HOME": str(base)}
+        self.stub(self.repo / "external" / "bin" / "ooz", "ooz")
 
     def tearDown(self):
         self.tmp.cleanup()
