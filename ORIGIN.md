@@ -97,6 +97,10 @@ O `CHANGELOG.md` é o histórico do Ounce2NX até a 0.1.6, mantido como está.
   runtime responde os limites da GPU do Switch 1, 2048, 16384 e 16384
   (`src/common/nvn_fmt.c`, itens em `include/o2n/nvn_fmt.h`), conferidos
   por um autoteste no boot (`src/runtime/nvn_info_selftest.c`).
+- **Runtime, GameChat:** o original não tinha hook para o `nn::chat`, e o
+  SDK esperava para sempre no `sm` pelo serviço `chat:u`, que o Switch 1 não
+  tem. Agora `nn::chat::Initialize` não faz nada e `nn::chat::IsChatting`
+  responde que não (`src/runtime/s2only.c`, tabela em `src/runtime/gfx.c`).
 - **Docs:** sem as partes do app desktop, do AppImage, das releases e do
   WSL2, com os requisitos do macOS. Os docs herdados continuam em inglês.
 - **Novos:** `README.md`, `CLAUDE.md` e este arquivo, em pt-BR;

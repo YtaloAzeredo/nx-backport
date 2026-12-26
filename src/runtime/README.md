@@ -11,7 +11,7 @@ Everything from the title's start to the game's stop.
 | `loader.c` | Own process handle, heap sizing, permissions, unmapping |
 | `gate.c`, `gate_asm.s` | SVC gate: trampoline, dispatcher, real-SVC table, game entry |
 | `ipc.c`, `iface.c` | Service trace, Switch 2 command handling, local objects and their tables |
-| `s2only.c` | Hooks for Switch 2-only SDK features (no guest, no sensor) |
+| `s2only.c` | Hooks for Switch 2-only SDK features (no guest, no sensor, no GameChat) |
 | `crash.c` | CPU exception handler for every thread |
 | `logfile.c` | Drains the log ring to the SD card |
 | `stall.c` | Stall report: thread registers and call chains when the game stops presenting |

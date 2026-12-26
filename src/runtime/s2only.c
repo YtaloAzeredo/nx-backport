@@ -368,6 +368,17 @@ void o2n_s2_nmouse_config(const void *config)
     FIRST("nn::hid::SetNmouseButtonConfig*: no device to configure");
 }
 
+void o2n_s2_chat_initialize(void)
+{
+    FIRST("nn::chat::Initialize: no GameChat on a Switch 1; nothing to start");
+}
+
+bool o2n_s2_chat_is_chatting(void)
+{
+    FIRST("nn::chat::IsChatting: no GameChat on a Switch 1; not chatting");
+    return false;
+}
+
 /* --- nn::nifm network profile ------------------------------------------------- */
 
 /* The Switch 2 SDK's nn::nifm::GetCurrentNetworkProfile asks IGeneralService
