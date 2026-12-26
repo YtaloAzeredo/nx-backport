@@ -6,6 +6,7 @@
  */
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 typedef struct {
@@ -65,3 +66,7 @@ void o2n_nvn_set_api_minor(int32_t minor);
 /* game.ini nvn_command_min: the answer for COMMAND_BUFFER_MIN_COMMAND_SIZE
    (item 0x15), 512 until set. */
 void o2n_nvn_set_command_min(uint32_t bytes);
+#define O2N_NVN_INFO_MAX_TEXTURE_LAYERS 0x2Du
+#define O2N_NVN_INFO_MAX_TEXTURE_SIZE 0x3Du
+#define O2N_NVN_INFO_MAX_CUBE_MAP_SIZE 0x40u
+int o2n_nvn_info_selftest(char *err, size_t errsz);

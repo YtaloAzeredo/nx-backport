@@ -91,6 +91,12 @@ O `CHANGELOG.md` é o histórico do Ounce2NX até a 0.1.6, mantido como está.
   O cave do perfil fica na área do `main`. Um autoteste novo no boot
   (`src/runtime/layout_selftest.c`) confere o layout e a mudança de lugar
   dos módulos.
+- **Runtime, limites de textura:** o original respondia 0 aos itens `0x2d`,
+  `0x3d` e `0x40` do `nvnDeviceGetInteger` (camadas, tamanho de textura e de
+  cube map), e a validação de textura do UE5 reprovava toda textura. Agora o
+  runtime responde os limites da GPU do Switch 1, 2048, 16384 e 16384
+  (`src/common/nvn_fmt.c`, itens em `include/o2n/nvn_fmt.h`), conferidos
+  por um autoteste no boot (`src/runtime/nvn_info_selftest.c`).
 - **Docs:** sem as partes do app desktop, do AppImage, das releases e do
   WSL2, com os requisitos do macOS. Os docs herdados continuam em inglês.
 - **Novos:** `README.md`, `CLAUDE.md` e este arquivo, em pt-BR;

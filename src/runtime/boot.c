@@ -1457,6 +1457,11 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         o2n_logfile_close();
         return -1;
     }
+    if (o2n_nvn_info_selftest(err, errsz) != 0) {
+        o2n_summary_write("Self-test failed; see last.log.");
+        o2n_logfile_close();
+        return -1;
+    }
     if (cfg->boot_stop == O2N_STOP_SELFTEST) {
         o2n_summary_write("Self-test passed (boot_stop = selftest).");
         o2n_logfile_close();

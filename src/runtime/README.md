@@ -26,6 +26,7 @@ Everything from the title's start to the game's stop.
 | `nvn_dk.c` | NVN service thread on deko3d: memory, textures, shaders, submits, presents |
 | `nvn_vpool.c` | NVN virtual memory pools: GPU ranges, page mappings, textures in them |
 | `nvn_selftest.c`, `nvn_cstest.c` | NVN self-test and console compute shader tests |
+| `nvn_info_selftest.c` | Boot self-test of the NVN device limits the runtime answers (texture sizes, layers) |
 | `saltynx.c` | Frame rate and resolutions for SaltyNX overlays: finds the NX-FPS block, updates it at each present |
 | `movie.c`, `movie_vpx.c` | The SDK's movie decoder, taken over: methods and the libvpx worker |
 | `shaders/` | The runtime's own test shaders (compiled with uam at build time) |

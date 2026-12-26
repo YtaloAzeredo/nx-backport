@@ -30,9 +30,10 @@ em [ORIGIN.md](ORIGIN.md).
 
 - **Orbitals Deluxe Edition** (`games/orbitals`): atualização 1.0.5 (`327680`),
   experimental. Ainda não inicia: o jogo prepara a memória, inicia os
-  gráficos e abre os arquivos `.pak`, mas trava logo depois, ao ler um
-  ponteiro nulo durante a inicialização do engine. O perfil pede 48 GiB de
-  espaço de endereços em vez dos 62 GiB do jogo, que não cabem no Switch 1.
+  gráficos, abre os arquivos `.pak` e cria as primeiras texturas, mas fica
+  em tela preta quando inicia o chat de voz do Switch 2 (o serviço
+  `chat:u`, que o Switch 1 não tem). O perfil pede 48 GiB de espaço de
+  endereços em vez dos 62 GiB do jogo, que não cabem no Switch 1.
   O pacote de shaders ainda não tem 305 vertex shaders, e partes da tela
   podem não ser desenhadas.
 
