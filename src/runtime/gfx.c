@@ -401,6 +401,7 @@ enum {
     H_VI_VSYNC_EVENT,
     H_VI_CREATE_LAYER_SIZE,
     H_VI_CREATE_LAYER_SETTINGS,
+    H_VI_LATEST_FRAME,
     H_IMPLEMENTED,
 };
 
@@ -870,6 +871,16 @@ static void hk_vi_swap_ext_clear(void *layer)
     }
 }
 
+static uint32_t hk_vi_latest_frame(uint64_t *out, const void *layer)
+{
+    (void)layer;
+    FIRST_CALL(H_VI_LATEST_FRAME);
+    if (out) {
+        *out = __atomic_load_n(&g_o2n_gfx.frames, __ATOMIC_RELAXED);
+    }
+    return 0;
+}
+
 /* nn::vi::QueryDisplayHdrStatus(bool *, HdrOutputFormat *, uint16_t *, const
    Display *) and QueryDisplayVrrSupported(bool *, const Display *). The SDK
    answers only for its own display (0x272 for the runtime's). The Switch 1
@@ -1041,6 +1052,8 @@ const O2nHookDef g_o2n_gfx_hooks[] = {
     [H_VI_CREATE_LAYER_SETTINGS] = {"_ZN2nn2vi11CreateLayerEPPNS0_5LayerEPNS0_7DisplayEPKNS0_21"
                                     "LayerCreationSettingsE",
                                     FN(hk_vi_create_layer_settings)},
+    [H_VI_LATEST_FRAME] = {"_ZN2nn2vi20GetLatestFrameNumberEPmPKNS0_5LayerE",
+                           FN(hk_vi_latest_frame)},
 
     /* Switch 2 SDK features with no Switch 1 service (s2only.c): no GameShare
        guest, no Joy-Con 2 mouse sensor. Unhooked, their SDK code waits forever

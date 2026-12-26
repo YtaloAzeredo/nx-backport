@@ -30,11 +30,11 @@ em [ORIGIN.md](ORIGIN.md).
 
 - **Orbitals Deluxe Edition** (`games/orbitals`): atualização 1.0.5 (`327680`),
   experimental. Ainda não inicia: o jogo prepara a memória, inicia os
-  gráficos, abre os arquivos `.pak` e cria as primeiras texturas, mas fecha
-  sozinho quando pergunta o número do último quadro da tela à biblioteca de
-  vídeo do Switch 2 (`nn::vi2`), que o runtime não substitui. O perfil pede
-  48 GiB de espaço de endereços em vez dos 62 GiB do jogo, que não cabem no
-  Switch 1.
+  gráficos, abre os arquivos `.pak`, cria as primeiras texturas e inicia o
+  áudio, mas fecha sozinho quando abre o decodificador de Opus por hardware
+  do Switch 2 (`nn::codec::hwacod`): ele manda ao serviço `hwopus` um
+  comando que o Switch 1 não tem. O perfil pede 48 GiB de espaço de
+  endereços em vez dos 62 GiB do jogo, que não cabem no Switch 1.
   O pacote de shaders ainda não tem 305 vertex shaders, e partes da tela
   podem não ser desenhadas.
 
