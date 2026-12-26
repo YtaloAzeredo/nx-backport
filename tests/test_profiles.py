@@ -15,6 +15,15 @@ GAMES = REPO / "games"
 APP_MIN = 0x0100000000010000
 APP_MAX = 0x01FFFFFFFFFFFFFF
 SWITCH2_PROGRAM_ID = 0x040032B023CA4000
+SWITCH1_ALIAS_REGION = 0x1000000000
+LAZY_HEAP_MIB_DEFAULT = 9728
+LAZY_HEAP_ALIGN = 2 << 20
+LAZY_SIDE_RANGE = 256 << 20
+ZRAM_STORE_MAX = 2048 << 20
+VAMM_GUARD = 0x2000
+VAMM_ALIGN = 2 << 20
+ADDRESS_REGION_SITE = "main+0x144e0"
+DEFAULT_REGION_WORD = 0xB26113E8
 
 
 def profile_keys(folder: Path) -> dict[str, str]:
@@ -23,6 +32,12 @@ def profile_keys(folder: Path) -> dict[str, str]:
         key, value = line.split("=", 1)
         keys[key.strip()] = value.split(" #", 1)[0].strip()
     return keys
+
+
+def told_alias_region(keys: dict[str, str]) -> int:
+    heap = int(keys.get("lazy_heap_mib", str(LAZY_HEAP_MIB_DEFAULT)), 0) << 20
+    heap = -(-heap // LAZY_HEAP_ALIGN) * LAZY_HEAP_ALIGN
+    return SWITCH1_ALIAS_REGION - heap - LAZY_SIDE_RANGE - ZRAM_STORE_MAX
 
 
 class ProfilesTest(unittest.TestCase):
@@ -65,6 +80,22 @@ class ProfilesTest(unittest.TestCase):
         self.assertTrue(APP_MIN <= title_id <= APP_MAX, "0x%016x" % title_id)
         self.assertEqual(title_id & 0xFFF, 0, "0x%016x" % title_id)
         self.assertNotEqual(title_id, SWITCH2_PROGRAM_ID)
+
+    def test_orbitals_asks_for_an_address_region_the_switch_1_has(self):
+        patches = [
+            line.split("=", 1)[1].split(" #", 1)[0].split()
+            for _, line in o2n_profile.lines(str(GAMES / "orbitals"))
+            if line.split("=", 1)[0].strip() == "patch"
+        ]
+        found = [patch for patch in patches if patch[0] == ADDRESS_REGION_SITE]
+        self.assertEqual(len(found), 1, patches)
+        old, new = int(found[0][1], 16), int(found[0][2], 16)
+        self.assertEqual(old, DEFAULT_REGION_WORD)
+        self.assertEqual(new & 0xFFE0001F, 0xD2C00008, "0x%08x" % new)
+        size = ((new >> 5) & 0xFFFF) << 32
+        self.assertEqual(size, 48 << 30)
+        region = told_alias_region(profile_keys(GAMES / "orbitals"))
+        self.assertLessEqual(size + VAMM_GUARD + VAMM_ALIGN, region, "0x%x" % region)
 
 
 if __name__ == "__main__":

@@ -29,10 +29,12 @@ em [ORIGIN.md](ORIGIN.md).
 ## Jogos
 
 - **Orbitals Deluxe Edition** (`games/orbitals`): atualização 1.0.5 (`327680`),
-  experimental. Ainda não inicia: o runtime carrega e mapeia o jogo, mas o
-  jogo fecha sozinho logo no começo, quando prepara a memória virtual do
-  SDK. O pacote de shaders ainda não tem 305
-  vertex shaders, e partes da tela podem não ser desenhadas.
+  experimental. Ainda não inicia: o jogo prepara a memória, inicia os
+  gráficos e abre os arquivos `.pak`, mas trava logo depois, ao ler um
+  ponteiro nulo durante a inicialização do engine. O perfil pede 48 GiB de
+  espaço de endereços em vez dos 62 GiB do jogo, que não cabem no Switch 1.
+  O pacote de shaders ainda não tem 305 vertex shaders, e partes da tela
+  podem não ser desenhadas.
 
 ## Requisitos
 
