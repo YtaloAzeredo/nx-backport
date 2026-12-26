@@ -28,7 +28,11 @@ em [ORIGIN.md](ORIGIN.md).
 
 ## Jogos
 
-Ainda não há perfis. O primeiro será o Orbitals, em `games/orbitals`.
+- **Orbitals Deluxe Edition** (`games/orbitals`): atualização 1.0.5 (`327680`),
+  experimental. Ainda não inicia: o runtime põe uma única área de stubs
+  depois de todos os módulos, e o `rtld` e o começo do `main` ficam fora do
+  alcance de um desvio (±128 MiB). O pacote de shaders ainda não tem 305
+  vertex shaders, e partes da tela podem não ser desenhadas.
 
 ## Requisitos
 
