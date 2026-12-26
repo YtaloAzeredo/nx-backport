@@ -19,9 +19,10 @@
 #include <stdint.h>
 
 #include "o2n/cpuload.h"
+#include "o2n/dump.h"
 
 #define O2N_GATE_MAX_MODULES 16
-#define O2N_GATE_MAX_HIDDEN 4
+#define O2N_GATE_MAX_HIDDEN (O2N_MAX_MODULES + 2)
 
 typedef struct {
     uint64_t x[16]; /* x0..x15 */
@@ -38,9 +39,13 @@ typedef struct {
 _Static_assert(sizeof(O2nGateFrame) == 0xF0, "gate frame layout is shared with gate_asm.s");
 
 typedef struct {
-    char name[12];
+    char name[16];
     uint64_t start, end;
 } O2nGateModule;
+
+_Static_assert(O2N_GATE_MAX_HIDDEN >= O2N_MAX_MODULES + 2, "a hidden range per patch area");
+_Static_assert(sizeof(((O2nGateModule *)0)->name) >= sizeof("subsdk9.patch"),
+               "a patch area's name fits");
 
 typedef enum {
     O2N_STOP_NONE = 0,
@@ -81,7 +86,7 @@ typedef struct {
     uint64_t modules_start, modules_end; /* game images, reported as Code/CodeData */
     O2nGateModule hidden[O2N_GATE_MAX_HIDDEN];
     uint32_t hidden_count;               /* reported as Inaccessible */
-    uint64_t cave_start, cave_end;       /* the profile's code cave (in "patch"), for names */
+    uint64_t cave_start, cave_end;       /* the profile's code cave (in "<module>.patch"), for names */
 
     /* Heap: the game's heap starts `heap_reserve` bytes into the real heap. */
     uint64_t heap_base;

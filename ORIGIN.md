@@ -82,6 +82,15 @@ O `CHANGELOG.md` é o histórico do Ounce2NX até a 0.1.6, mantido como está.
 - **`scripts/collect-licenses.py` e `third_party/licenses/`:** só as partes
   `settings`, `runtime` e `tools`. A parte `tools` só funciona depois de um
   build self-contained do tradutor, que traz as licenças do .NET.
+- **Runtime, área de stubs:** o original punha uma área só, depois de todos
+  os módulos, e um desvio alcança ±128 MiB. No Orbitals Deluxe Edition, o
+  `rtld` e o começo do `main` ficavam fora de alcance e o boot parava no
+  rewrite. Agora cada módulo tem a sua área logo abaixo dele
+  (`src/runtime/layout.c`), com um alvo do rewrite por módulo e uma faixa
+  escondida por área no gate (`src/runtime/boot.c`, `include/o2n/gate.h`).
+  O cave do perfil fica na área do `main`. Um autoteste novo no boot
+  (`src/runtime/layout_selftest.c`) confere o layout e a mudança de lugar
+  dos módulos.
 - **Docs:** sem as partes do app desktop, do AppImage, das releases e do
   WSL2, com os requisitos do macOS. Os docs herdados continuam em inglês.
 - **Novos:** `README.md`, `CLAUDE.md` e este arquivo, em pt-BR;
@@ -93,14 +102,19 @@ O `CHANGELOG.md` é o histórico do Ounce2NX até a 0.1.6, mantido como está.
 
 - Os nomes internos: `o2n_*`, `Ounce2NX.nro`, `/switch/ounce2nx/` no
   cartão SD.
-- Comentários e docstrings do código herdado não foram mexidos, com duas
+- Comentários e docstrings do código herdado não foram mexidos, com três
   exceções:
   - em `scripts/collect-licenses.py`, o docstring e o comentário da seção do
     borealis perderam o app desktop e o AppImage junto com as partes
     removidas, e o docstring ganhou o ooz;
   - o docstring do `tools/shaders/o2n_shextract.py` ganhou o item dos
     contêineres IoStore, e o item do `.pak` passou a terminar em ponto e
-    vírgula.
+    vírgula;
+  - com a área de stubs por módulo, o bloco do topo de
+    `include/o2n/layout.h`, o comentário do `cave_start` em
+    `include/o2n/gate.h` e a linha do `layout.c` em `src/runtime/README.md`
+    passaram a dizer onde ficam as áreas. Os comentários de
+    `o2n_layout_finish` saíram junto com a função.
 
   Outros ainda citam o app desktop, o AppImage ou scripts que
   saíram (por exemplo,
