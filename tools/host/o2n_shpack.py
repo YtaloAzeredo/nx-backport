@@ -156,6 +156,8 @@ SBUF_BASE = {"vs": 68, "hs": 132, "ds": 196, "gs": 260, "ps": 324, "cs": 196}  #
 UBO_TABLE_CS = 132
 SBUF_FROM_UBO = 0x40
 SBUF_RAW = 0x80  # + cb_offset of a cb_slot 255 entry (include/o2n/nvn_pack.h O2N_PACK_SBUF_POOLS)
+SBUF_UBO0_DESC = 0xC0
+SBUF_UBO0_DESC_MAX = 62
 SBUF_MAGIC = b"O2NSBUF1"
 
 
@@ -164,6 +166,11 @@ def sbuf_slot(stage, b):
     for a compute uniform slot read through global memory), or None."""
     if b.get("cb_slot", -1) == 255 and b.get("cb_offset", -1) in (0, 1, 2, 3):
         return SBUF_RAW + b["cb_offset"]
+    if b.get("cb_slot", -1) == 3:
+        o = b.get("cb_offset", -1)
+        if o >= 0 and o % 2 == 0 and o // 2 <= SBUF_UBO0_DESC_MAX:
+            return SBUF_UBO0_DESC | o // 2
+        return None
     if b.get("cb_slot", -1) != 0:
         return None
     o = b.get("cb_offset", -1)

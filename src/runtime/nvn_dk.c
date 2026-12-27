@@ -50,6 +50,7 @@
 #include "o2n/log.h"
 #include "o2n/reclaim.h"
 #include "o2n/spinsleep.h"
+#include "o2n/ubo_sbuf.h"
 #include "o2n/stall.h"
 #include "o2n/zram.h"
 #include "o2n/nvn_fmt.h"
@@ -8302,6 +8303,61 @@ static NvnShader *prog_stage_shader(uint32_t slot, uint32_t st)
     return NULL;
 }
 
+static uint32_t g_ubo_desc_told;
+static bool g_ubo_desc_bound;
+
+typedef struct {
+    uint64_t addr, gpu;
+    uint32_t size, pool;
+    const char *why;
+} UboDesc;
+
+static UboDesc ubo_desc(const NvnReplayState *rs, uint32_t ns, uint32_t idx)
+{
+    UboDesc d = {0};
+    uint64_t ua = rs->ubo[ns][0][0], un = rs->ubo[ns][0][1], off = 0;
+    uint32_t nw = idx * 2u + 3u;
+    const uint32_t *w = ua && un >= nw * 4ull ? (const uint32_t *)gpu_cpu_any(ua, nw * 4ull)
+                                              : NULL;
+    if (!o2n_ubo_sbuf_read(w, w ? nw : 0, idx, &d.addr, &d.size)) {
+        d.why = !ua || un < nw * 4ull ? "uniform buffer 0 is unbound or ends before the descriptor"
+                : !w                  ? "uniform buffer 0 is in no pool block"
+                                      : "the descriptor is empty";
+    } else if (o2n_ubo_sbuf_shader_pool(d.addr, NVN_MAX_POOLS, &d.pool, &off)) {
+        const NvnPoolHost *h = &g_nvn.pools[d.pool - 1];
+        uint64_t n = d.size ? d.size : 1u;
+        if (!__atomic_load_n(&h->used, __ATOMIC_ACQUIRE) || !(h->flags & NVN_POOL_SHADER_CODE) ||
+            h->gpu != NVN_SHADER_POOL_GPU(d.pool) || off + n > h->size) {
+            d.why = "its address names no shader code pool's memory";
+        } else if (!(d.gpu = range_gpu(d.pool, off, n, true))) {
+            d.why = "its shader code pool bytes got no block";
+        }
+    } else {
+        d.gpu = d.addr;
+    }
+    return d;
+}
+
+static DkBufExtents ubo_desc_sbuf(const NvnReplayState *rs, uint32_t ns, const NvnShader *s,
+                                  uint32_t binding, uint32_t idx)
+{
+    UboDesc d = ubo_desc(rs, ns, idx);
+    if (d.why && g_ubo_desc_told < 8) {
+        g_ubo_desc_told++;
+        O2N_INFO("NVN: shader %016lx (deko3d stage %u) storage binding %u from uniform buffer 0 "
+                 "word %u (0x%lx, 0x%x bytes): %s",
+                 (unsigned long)s->key, s->dk_stage, binding, idx * 2u, (unsigned long)d.addr,
+                 d.size, d.why);
+    } else if (!d.why && !__atomic_exchange_n(&g_ubo_desc_bound, true, __ATOMIC_RELAXED)) {
+        O2N_INFO("NVN: shader %016lx (deko3d stage %u) storage binding %u from uniform buffer 0 "
+                 "word %u: 0x%lx (0x%x bytes)%s, bound at 0x%lx (pool %d)",
+                 (unsigned long)s->key, s->dk_stage, binding, idx * 2u, (unsigned long)d.addr,
+                 d.size, d.pool ? " in a shader code pool" : "", (unsigned long)d.gpu,
+                 o2n_nvn_gpu_pool(d.gpu));
+    }
+    return d.why ? (DkBufExtents){0, 0} : (DkBufExtents){d.gpu, d.size};
+}
+
 static void emit_bindings(DkCmdBuf cb, NvnReplayState *rs, bool compute, uint32_t qi)
 {
     /* Each stage's shader from the program bound at that stage. */
@@ -8431,6 +8487,22 @@ static void emit_bindings(DkCmdBuf cb, NvnReplayState *rs, bool compute, uint32_
                     raw_told++;
                     raw_told_at = g_presents_seen;
                     raw_note(rs, s, ns);
+                }
+                continue;
+            }
+            if (slot >= O2N_PACK_SBUF_UBO0_DESC && slot != O2N_SBUF_NONE) {
+                DkBufExtents e = ubo_desc_sbuf(rs, ns, s, s->sbuf[k].binding,
+                                               slot - O2N_PACK_SBUF_UBO0_DESC);
+                if (!e.addr) {
+                    e = (DkBufExtents){standin_block(), STANDIN_SIZE};
+                    if (!e.addr && compute) {
+                        rs->sbuf_missing |= miss;
+                    } else if (!e.addr) {
+                        rs->gsbuf_miss |= (uint8_t)(1u << sti);
+                    }
+                }
+                if (e.addr) {
+                    bind_sbuf(cb, want, st, s->sbuf[k].binding, e);
                 }
                 continue;
             }
@@ -9453,6 +9525,14 @@ static void fold_note_writes_op(const NvnQueueHost *q, uint32_t op, const void *
         for (uint32_t i = 0; p && p->state == 1 && i < p->n; i++) {
             const NvnShader *cs = p->sh[i];
             for (uint32_t k = 0; cs->dk_stage == DkStage_Compute && k < cs->nsbuf; k++) {
+                uint32_t sl = cs->sbuf[k].slot;
+                if (sl >= O2N_PACK_SBUF_UBO0_DESC && sl != O2N_SBUF_NONE) {
+                    UboDesc d = ubo_desc(&q->rs, NVN_STAGE_COMPUTE, sl - O2N_PACK_SBUF_UBO0_DESC);
+                    if (!d.why) {
+                        fold_gpu_wrote(q, d.gpu, d.size);
+                    }
+                    continue;
+                }
                 const uint64_t *b = q->rs.ssbo[NVN_STAGE_COMPUTE][cs->sbuf[k].slot & 15];
                 fold_gpu_wrote(q, b[0], b[1]);
             }

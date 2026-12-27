@@ -46,6 +46,7 @@
 #include "o2n/upscale.h"
 #include "o2n/romfs_io.h"
 #include "o2n/stall.h"
+#include "o2n/ubo_sbuf.h"
 #include "o2n/util.h"
 #include "o2n/version.h"
 
@@ -1463,6 +1464,11 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         return -1;
     }
     if (o2n_frame_history_selftest(err, errsz) != 0) {
+        o2n_summary_write("Self-test failed; see last.log.");
+        o2n_logfile_close();
+        return -1;
+    }
+    if (o2n_ubo_sbuf_selftest(err, errsz) != 0) {
         o2n_summary_write("Self-test failed; see last.log.");
         o2n_logfile_close();
         return -1;
