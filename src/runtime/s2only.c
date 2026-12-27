@@ -379,6 +379,51 @@ bool o2n_s2_chat_is_chatting(void)
     return false;
 }
 
+size_t o2n_s2_opus_manager_size(int rate, int channels, int64_t frame, int decoders, int buffers)
+{
+    (void)rate;
+    (void)channels;
+    (void)frame;
+    (void)decoders;
+    (void)buffers;
+    FIRST("nn::codec::GetHardwareOpusDecoderManagerWorkBufferSize: no Switch 2 audio codec on a "
+          "Switch 1; 4 KiB that stays unused");
+    return 0x1000;
+}
+
+uint32_t o2n_s2_opus_manager_initialize(void *manager, void *event, int rate, int channels,
+                                        int64_t frame, int decoders, int buffers, void *work,
+                                        size_t size)
+{
+    (void)event;
+    (void)rate;
+    (void)channels;
+    (void)frame;
+    (void)decoders;
+    (void)buffers;
+    (void)work;
+    (void)size;
+    FIRST("nn::codec::InitializeHardwareOpusDecoderManager: no Switch 2 audio codec on a Switch 1; "
+          "manager left empty, so a game that checks it decodes Opus in software");
+    if (manager) {
+        o2n_memset(manager, 0, 0x18);
+    }
+    return 0;
+}
+
+uint32_t o2n_s2_opus_decoder_initialize(void *decoder, int rate, int channels, int64_t frame,
+                                        void *manager)
+{
+    (void)decoder;
+    (void)rate;
+    (void)channels;
+    (void)frame;
+    (void)manager;
+    FIRST("nn::codec::InitializeHardwareOpusDecoder (manager): no Switch 2 audio codec on a "
+          "Switch 1; decoder left unused");
+    return 0;
+}
+
 /* --- nn::nifm network profile ------------------------------------------------- */
 
 /* The Switch 2 SDK's nn::nifm::GetCurrentNetworkProfile asks IGeneralService

@@ -30,11 +30,15 @@ em [ORIGIN.md](ORIGIN.md).
 
 - **Orbitals Deluxe Edition** (`games/orbitals`): atualização 1.0.5 (`327680`),
   experimental. Ainda não inicia: o jogo prepara a memória, inicia os
-  gráficos, abre os arquivos `.pak`, cria as primeiras texturas e inicia o
-  áudio, mas fecha sozinho quando abre o decodificador de Opus por hardware
-  do Switch 2 (`nn::codec::hwacod`): ele manda ao serviço `hwopus` um
-  comando que o Switch 1 não tem. O perfil pede 48 GiB de espaço de
-  endereços em vez dos 62 GiB do jogo, que não cabem no Switch 1.
+  gráficos e o áudio (o Wwise passa para o Opus por software; o som ainda
+  não foi conferido), abre o vídeo de abertura e apresenta 48 quadros, que
+  aparecem como uma tela branca. Depois a renderização para, e mais de um
+  minuto depois o UE5 encerra o jogo porque a thread principal esperou
+  demais por ela. O perfil pede 48 GiB de espaço de endereços em vez dos
+  62 GiB do jogo, que não cabem no Switch 1, e faz o jogo liberar os pools
+  de memória da GPU sem acesso da CPU pelo endereço de CPU da memória deles
+  (o jogo usava o endereço de GPU do pool, que no runtime do Switch 1 não é o
+  mesmo da CPU).
   O pacote de shaders ainda não tem 305 vertex shaders, e partes da tela
   podem não ser desenhadas.
 

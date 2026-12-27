@@ -52,6 +52,12 @@ bool o2n_s2_nmouse_enable(uint64_t handle, bool on);
 bool o2n_s2_nmouse_position(uint64_t handle, int x, int y);
 void o2n_s2_chat_initialize(void);
 bool o2n_s2_chat_is_chatting(void);
+size_t o2n_s2_opus_manager_size(int rate, int channels, int64_t frame, int decoders, int buffers);
+uint32_t o2n_s2_opus_manager_initialize(void *manager, void *event, int rate, int channels,
+                                        int64_t frame, int decoders, int buffers, void *work,
+                                        size_t size);
+uint32_t o2n_s2_opus_decoder_initialize(void *decoder, int rate, int channels, int64_t frame,
+                                        void *manager);
 
 /* nn::nifm: the SDK functions the network profile hook calls. Boot finds
    them by name before the game runs; 0 when the game's SDK lacks one. */

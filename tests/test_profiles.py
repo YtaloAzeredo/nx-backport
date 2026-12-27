@@ -24,6 +24,16 @@ VAMM_GUARD = 0x2000
 VAMM_ALIGN = 2 << 20
 ADDRESS_REGION_SITE = "main+0x144e0"
 DEFAULT_REGION_WORD = 0xB26113E8
+POOL_FREE_SITES = {
+    "main+0x1528bd0": 0x37000180,
+    "main+0x1538630": 0x370005A0,
+    "main+0x1539088": 0x37000340,
+    "main+0x15393b4": 0x37000080,
+    "main+0x1546fe8": 0x37000080,
+}
+TBNZ_W0_BIT0_MASK = 0xFFF8001F
+TBNZ_W0_BIT0 = 0x37000000
+NOP = 0xD503201F
 
 
 def profile_keys(folder: Path) -> dict[str, str]:
@@ -32,6 +42,14 @@ def profile_keys(folder: Path) -> dict[str, str]:
         key, value = line.split("=", 1)
         keys[key.strip()] = value.split(" #", 1)[0].strip()
     return keys
+
+
+def profile_patches(folder: Path) -> list[list[str]]:
+    return [
+        line.split("=", 1)[1].split(" #", 1)[0].split()
+        for _, line in o2n_profile.lines(str(folder))
+        if line.split("=", 1)[0].strip() == "patch"
+    ]
 
 
 def told_alias_region(keys: dict[str, str]) -> int:
@@ -82,11 +100,7 @@ class ProfilesTest(unittest.TestCase):
         self.assertNotEqual(title_id, SWITCH2_PROGRAM_ID)
 
     def test_orbitals_asks_for_an_address_region_the_switch_1_has(self):
-        patches = [
-            line.split("=", 1)[1].split(" #", 1)[0].split()
-            for _, line in o2n_profile.lines(str(GAMES / "orbitals"))
-            if line.split("=", 1)[0].strip() == "patch"
-        ]
+        patches = profile_patches(GAMES / "orbitals")
         found = [patch for patch in patches if patch[0] == ADDRESS_REGION_SITE]
         self.assertEqual(len(found), 1, patches)
         old, new = int(found[0][1], 16), int(found[0][2], 16)
@@ -96,6 +110,17 @@ class ProfilesTest(unittest.TestCase):
         self.assertEqual(size, 48 << 30)
         region = told_alias_region(profile_keys(GAMES / "orbitals"))
         self.assertLessEqual(size + VAMM_GUARD + VAMM_ALIGN, region, "0x%x" % region)
+
+    def test_orbitals_frees_cpu_less_pools_by_their_cpu_address(self):
+        patches = profile_patches(GAMES / "orbitals")
+        for site, word in POOL_FREE_SITES.items():
+            with self.subTest(site=site):
+                found = [patch for patch in patches if patch[0] == site]
+                self.assertEqual(len(found), 1, patches)
+                old, new = int(found[0][1], 16), int(found[0][2], 16)
+                self.assertEqual(old, word, "0x%08x" % old)
+                self.assertEqual(old & TBNZ_W0_BIT0_MASK, TBNZ_W0_BIT0, "0x%08x" % old)
+                self.assertEqual(new, NOP, "0x%08x" % new)
 
 
 if __name__ == "__main__":

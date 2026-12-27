@@ -1139,6 +1139,35 @@ const O2nHookDef g_o2n_gfx_hooks[] = {
        (s2only.c); GetCurrentProxySetting calls it. */
     {"_ZN2nn4nifm24GetCurrentNetworkProfileEPNS0_20NetworkProfileDataV2E",
      FN(o2n_s2_nifm_current_profile)},
+    {"_ZN2nn5codec43GetHardwareOpusDecoderManagerWorkBufferSizeEiiNS_8TimeSpanEii",
+     FN(o2n_s2_opus_manager_size)},
+    {"_ZN2nn5codec36InitializeHardwareOpusDecoderManagerEPNS0_30HardwareOpusDecoderManagerTypeEPNS_"
+     "2os15SystemEventTypeEiiNS_8TimeSpanEiiPvm",
+     FN(o2n_s2_opus_manager_initialize)},
+    {"_ZN2nn5codec29InitializeHardwareOpusDecoderEPNS0_23HardwareOpusDecoderTypeEiiNS_"
+     "8TimeSpanEPNS0_30HardwareOpusDecoderManagerTypeE",
+     FN(o2n_s2_opus_decoder_initialize)},
+    {"_ZN2nn5codec34ExecuteHardwareOpusDecoderDecodingEPNS0_30HardwareOpusDecoderManagerTypeE",
+     MISSING},
+    {"_ZN2nn5codec34FinalizeHardwareOpusDecoderManagerEPNS0_30HardwareOpusDecoderManagerTypeE",
+     MISSING},
+    {"_ZN2nn5codec46GetHardwareOpusDecoderManagerFreeIoBufferCountEPKNS0_"
+     "30HardwareOpusDecoderManagerTypeE",
+     MISSING},
+    {"_ZN2nn5codec36EnqueueOpusDataToHardwareOpusDecoderEPNS0_23HardwareOpusDecoderTypeEPmPKvm",
+     MISSING},
+    {"_ZN2nn5codec48DequeuePcmInterleavedDataFromHardwareOpusDecoderEPNS0_"
+     "23HardwareOpusDecoderTypeEPiPsm",
+     MISSING},
+    {"_ZN2nn5codec47GetHardwareOpusDecoderWaitingDecodeRequestCountEPKNS0_"
+     "23HardwareOpusDecoderTypeE",
+     MISSING},
+    {"_ZN2nn5codec49GetHardwareOpusDecoderExecutingDecodeRequestCountEPKNS0_"
+     "23HardwareOpusDecoderTypeE",
+     MISSING},
+    {"_ZN2nn5codec49GetHardwareOpusDecoderCompletedDecodeRequestCountEPKNS0_"
+     "23HardwareOpusDecoderTypeE",
+     MISSING},
 
     /* SDK exports that a game module imports and whose SDK code reaches
        nn::gsv::GetUserSession (the Switch 2 graphics supervisor), found with a

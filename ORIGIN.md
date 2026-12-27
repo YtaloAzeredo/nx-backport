@@ -105,6 +105,12 @@ O `CHANGELOG.md` é o histórico do Ounce2NX até a 0.1.6, mantido como está.
   `nn::vi::GetLatestFrameNumber`, que o SDK repassa à biblioteca de vídeo do
   Switch 2 (`nn::vi2`), e o jogo saltava para o endereço 0. Agora o hook
   responde com os quadros que o runtime já mostrou (`src/runtime/gfx.c`).
+- **Runtime, Opus por hardware:** o original não tinha hook para o
+  gerenciador de Opus por hardware do Switch 2 (`nn::codec::hwacod`), e o
+  SDK mandava ao `hwopus` um comando que o Switch 1 não tem. Agora o
+  gerenciador fica vazio e o Wwise do jogo decodifica Opus por software; as
+  outras funções do gerenciador param o jogo e mostram o nome
+  (`src/runtime/s2only.c`, tabela em `src/runtime/gfx.c`).
 - **Docs:** sem as partes do app desktop, do AppImage, das releases e do
   WSL2, com os requisitos do macOS. Os docs herdados continuam em inglês.
 - **Novos:** `README.md`, `CLAUDE.md` e este arquivo, em pt-BR;
