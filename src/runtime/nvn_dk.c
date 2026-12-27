@@ -17768,7 +17768,7 @@ static uint32_t present(uint32_t qslot, uint32_t wslot, uint32_t idx, const int3
     cap_present(w->presents);
     dd_present(w->presents);
     big_idle(w->presents);
-    __atomic_add_fetch(&g_o2n_gfx.frames, 1, __ATOMIC_RELAXED);
+    o2n_gfx_frame_shown();
     uint64_t now = armGetSystemTick();
     g_ovl.have_last = true;
     g_ovl.last_q = qslot;

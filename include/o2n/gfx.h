@@ -16,6 +16,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "o2n/frame_history.h"
 #include "o2n/hook.h"
 
 /* Operations of the service thread. */
@@ -42,6 +43,7 @@ typedef struct {
     bool ready;      /* service thread up and the framebuffer configured */
     void *window;    /* NWindow of the game's layer, once open */
     uint32_t frames; /* frames presented so far (service thread) */
+    uint64_t shown_ticks[O2N_FRAME_HISTORY_SLOTS];
     bool overlay;        /* overlay setting: status strip over the game's picture */
     uint32_t fps_limit;  /* fps_limit setting: presents a second at most, 0 = off */
     uint32_t docked_output; /* docked_output setting: 1080 or 720 */
@@ -103,6 +105,7 @@ uint32_t o2n_gfx_run(O2nGfxFn fn, void *ctx, uint32_t timeout_ms);
 /* Service thread (O2nGfxFn): the display's vsync event handle to *(uint32_t
    *)out, got once from vi (gfx_service.c). */
 uint32_t o2n_gfx_vsync_handle(void *out);
+void o2n_gfx_frame_shown(void);
 /* Boot: the SDK's nn::os::AttachReadableHandleToSystemEvent (0: none). */
 void o2n_gfx_set_attach_event(uint64_t fn);
 #define O2N_SDK_ATTACH_EVENT                                                                       \

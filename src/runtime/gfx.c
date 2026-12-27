@@ -402,6 +402,7 @@ enum {
     H_VI_CREATE_LAYER_SIZE,
     H_VI_CREATE_LAYER_SETTINGS,
     H_VI_LATEST_FRAME,
+    H_VI_FRAME_HISTORY,
     H_IMPLEMENTED,
 };
 
@@ -881,6 +882,22 @@ static uint32_t hk_vi_latest_frame(uint64_t *out, const void *layer)
     return 0;
 }
 
+static int hk_vi_frame_history(O2nFrameInfo *out, int count, const void *layer)
+{
+    (void)layer;
+    FIRST_CALL(H_VI_FRAME_HISTORY);
+    static bool told;
+    uint32_t frames = __atomic_load_n(&g_o2n_gfx.frames, __ATOMIC_ACQUIRE);
+    int n = o2n_frame_history_list(out, count, frames, g_o2n_gfx.shown_ticks);
+    if (out && count > 0 && n > 0 && !__atomic_exchange_n(&told, true, __ATOMIC_RELAXED)) {
+        O2N_INFO("nn::vi::ListFrameHistory: %d of %d entries, newest frame %lu (kind %lu) shown "
+                 "at uptime %lu ms; the runtime's presents",
+                 n, count, (unsigned long)out[0].frame, (unsigned long)out[0].kind,
+                 (unsigned long)(armTicksToNs(out[0].ticks[1]) / 1000000ULL));
+    }
+    return n;
+}
+
 /* nn::vi::QueryDisplayHdrStatus(bool *, HdrOutputFormat *, uint16_t *, const
    Display *) and QueryDisplayVrrSupported(bool *, const Display *). The SDK
    answers only for its own display (0x272 for the runtime's). The Switch 1
@@ -1054,6 +1071,8 @@ const O2nHookDef g_o2n_gfx_hooks[] = {
                                     FN(hk_vi_create_layer_settings)},
     [H_VI_LATEST_FRAME] = {"_ZN2nn2vi20GetLatestFrameNumberEPmPKNS0_5LayerE",
                            FN(hk_vi_latest_frame)},
+    [H_VI_FRAME_HISTORY] = {"_ZN2nn2vi16ListFrameHistoryEPNS0_9FrameInfoEiPKNS0_5LayerE",
+                            FN(hk_vi_frame_history)},
 
     /* Switch 2 SDK features with no Switch 1 service (s2only.c): no GameShare
        guest, no Joy-Con 2 mouse sensor. Unhooked, their SDK code waits forever

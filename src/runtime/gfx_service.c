@@ -76,6 +76,14 @@ static Result present_solid(Framebuffer *fb, uint32_t rgba)
     return nwindowQueueBuffer(fb->win, slot, NULL);
 }
 
+void o2n_gfx_frame_shown(void)
+{
+    uint32_t next = __atomic_load_n(&g_o2n_gfx.frames, __ATOMIC_RELAXED) + 1;
+    __atomic_store_n(&g_o2n_gfx.shown_ticks[next % O2N_FRAME_HISTORY_SLOTS], armGetSystemTick(),
+                     __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_o2n_gfx.frames, 1, __ATOMIC_RELEASE);
+}
+
 /* Frames of colour rgb (0xRRGGBB) brightening from a quarter to full over ms
    milliseconds: a moving picture shows that every frame reaches the screen. */
 static Result show(uint32_t rgb, uint32_t ms)
@@ -97,7 +105,7 @@ static Result show(uint32_t rgb, uint32_t ms)
             break;
         }
         frames++;
-        __atomic_add_fetch(&g_o2n_gfx.frames, 1, __ATOMIC_RELAXED);
+        o2n_gfx_frame_shown();
         if (el >= ms) {
             break;
         }

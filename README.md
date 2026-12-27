@@ -30,15 +30,15 @@ em [ORIGIN.md](ORIGIN.md).
 
 - **Orbitals Deluxe Edition** (`games/orbitals`): atualização 1.0.5 (`327680`),
   experimental. Ainda não inicia: o jogo prepara a memória, inicia os
-  gráficos e o áudio (o Wwise passa para o Opus por software; o som ainda
-  não foi conferido), abre o vídeo de abertura e apresenta 48 quadros, que
-  aparecem como uma tela branca. Depois a renderização para, e mais de um
-  minuto depois o UE5 encerra o jogo porque a thread principal esperou
-  demais por ela. O perfil pede 48 GiB de espaço de endereços em vez dos
-  62 GiB do jogo, que não cabem no Switch 1, e faz o jogo liberar os pools
-  de memória da GPU sem acesso da CPU pelo endereço de CPU da memória deles
-  (o jogo usava o endereço de GPU do pool, que no runtime do Switch 1 não é o
-  mesmo da CPU).
+  gráficos e o áudio (o Wwise passa para o Opus por software) e passa o vídeo
+  de abertura, que aparece como uma tela branca com som. Depois do vídeo, o
+  jogo reabre a janela, e nos primeiros quadros da cena seguinte uma unidade
+  de textura da GPU lê o endereço 0: o canal da GPU falha, e o tratador de
+  erros de GPU do SDK encerra o jogo. O perfil pede 48 GiB de espaço de
+  endereços em vez dos 62 GiB do jogo, que não cabem no Switch 1, e faz o
+  jogo liberar os pools de memória da GPU sem acesso da CPU pelo endereço de
+  CPU da memória deles (o jogo usava o endereço de GPU do pool, que no
+  runtime do Switch 1 não é o mesmo da CPU).
   O pacote de shaders ainda não tem 305 vertex shaders, e partes da tela
   podem não ser desenhadas.
 

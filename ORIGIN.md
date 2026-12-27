@@ -111,6 +111,15 @@ O `CHANGELOG.md` é o histórico do Ounce2NX até a 0.1.6, mantido como está.
   gerenciador fica vazio e o Wwise do jogo decodifica Opus por software; as
   outras funções do gerenciador param o jogo e mostram o nome
   (`src/runtime/s2only.c`, tabela em `src/runtime/gfx.c`).
+- **Runtime, histórico de quadros:** o original não tinha hook para
+  `nn::vi::ListFrameHistory`, cujo histórico o SDK só preenche quando ele
+  mesmo apresenta os quadros pelo `nn::vi2`. Com o runtime apresentando, o
+  histórico ficava vazio e o controle de ritmo de quadros do UE5 esperava
+  para sempre. Agora o runtime guarda o tick das últimas 8 apresentações e o
+  hook responde com elas, da mais nova para a mais velha, com os números que
+  o `GetLatestFrameNumber` já usa (`src/runtime/frame_history.c`, hook em
+  `src/runtime/gfx.c`, autoteste de boot em
+  `src/runtime/frame_history_selftest.c`).
 - **Docs:** sem as partes do app desktop, do AppImage, das releases e do
   WSL2, com os requisitos do macOS. Os docs herdados continuam em inglês.
 - **Novos:** `README.md`, `CLAUDE.md` e este arquivo, em pt-BR;
