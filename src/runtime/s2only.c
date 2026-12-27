@@ -424,6 +424,21 @@ uint32_t o2n_s2_opus_decoder_initialize(void *decoder, int rate, int channels, i
     return 0;
 }
 
+uint32_t o2n_s2_devmgr_initialize(void)
+{
+    FIRST("nn::audio::devmgr::Initialize: no Switch 2 audio device manager (auddmg:u) on a "
+          "Switch 1; the SDK's own result for it unreachable (0xa99), so no output stream opens "
+          "and the game's audio renderer output plays on");
+    return O2N_S2_AUDIO_DEVMGR_UNAVAILABLE;
+}
+
+void o2n_s2_audio_default_output(char *name)
+{
+    FIRST("nn::audio::GetDefaultVirtualOutputDevice: no Switch 2 virtual audio device on a "
+          "Switch 1; an empty name");
+    o2n_memset(name, 0, O2N_S2_AUDIO_DEVICE_NAME_SIZE);
+}
+
 /* --- nn::nifm network profile ------------------------------------------------- */
 
 /* The Switch 2 SDK's nn::nifm::GetCurrentNetworkProfile asks IGeneralService

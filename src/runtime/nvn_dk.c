@@ -51,6 +51,7 @@
 #include "o2n/reclaim.h"
 #include "o2n/spinsleep.h"
 #include "o2n/ubo_sbuf.h"
+#include "o2n/ubo_tex.h"
 #include "o2n/stall.h"
 #include "o2n/zram.h"
 #include "o2n/nvn_fmt.h"
@@ -8358,6 +8359,40 @@ static DkBufExtents ubo_desc_sbuf(const NvnReplayState *rs, uint32_t ns, const N
     return d.why ? (DkBufExtents){0, 0} : (DkBufExtents){d.gpu, d.size};
 }
 
+static uint32_t g_ubo_tex_told;
+static bool g_ubo_tex_bound;
+
+static uint32_t ubo_tex(const NvnReplayState *rs, uint32_t ns, const NvnShader *s,
+                        const NvnC2Tex *t)
+{
+    uint32_t slot = O2N_PACK_C2_UBO_SLOT(t->kind), k = O2N_PACK_C2_KIND(t->kind);
+    uint32_t end = t->tex;
+    if ((k == O2N_PACK_C2_SAMPLER || k == O2N_PACK_C2_SAMP_ID) && t->samp > end) {
+        end = t->samp;
+    }
+    uint32_t nw = end / 4u + 1u;
+    uint64_t ua = rs->ubo[ns][slot][0], un = rs->ubo[ns][slot][1];
+    const uint32_t *w = ua && un >= nw * 4ull ? (const uint32_t *)gpu_cpu_any(ua, nw * 4ull)
+                                              : NULL;
+    uint32_t h;
+    bool ok = o2n_ubo_tex_handle(w, w ? nw : 0, t->kind, t->tex, t->samp, &h);
+    const char *what = (t->kind & O2N_PACK_C2_IMAGE) ? "image" : "texture";
+    if (!ok && g_ubo_tex_told < 8) {
+        g_ubo_tex_told++;
+        O2N_INFO("NVN: shader %016lx (deko3d stage %u) %s binding %u from uniform buffer %u "
+                 "byte 0x%x: %s; handle 0 bound",
+                 (unsigned long)s->key, s->dk_stage, what, t->binding, slot, t->tex,
+                 !ua || un < nw * 4ull ? "the buffer is unbound or ends before the handle"
+                 : !w                  ? "the buffer is in no pool block"
+                                       : "an offset is not word aligned");
+    } else if (ok && !__atomic_exchange_n(&g_ubo_tex_bound, true, __ATOMIC_RELAXED)) {
+        O2N_INFO("NVN: shader %016lx (deko3d stage %u) %s binding %u from uniform buffer %u "
+                 "byte 0x%x: handle 0x%08x (the first texture from a uniform buffer)",
+                 (unsigned long)s->key, s->dk_stage, what, t->binding, slot, t->tex, h);
+    }
+    return h;
+}
+
 static void emit_bindings(DkCmdBuf cb, NvnReplayState *rs, bool compute, uint32_t qi)
 {
     /* Each stage's shader from the program bound at that stage. */
@@ -8573,6 +8608,19 @@ static void emit_bindings(DkCmdBuf cb, NvnReplayState *rs, bool compute, uint32_
                O2N_PACK_C2_*): a separate texture and sampler, or a texture
                word alone. */
             const NvnC2Tex *t = &s->c2tex[k];
+            if (t->kind & O2N_PACK_C2_UBO) {
+                bool image = (t->kind & O2N_PACK_C2_IMAGE) != 0;
+                uint32_t uh = ubo_tex(rs, ns, s, t);
+                if (g_o2n_gfx.diagnostics) {
+                    tex0_check(rs, s, t->binding, 0x200u | t->tex, uh, image);
+                    if (!image) {
+                        note_pitch(rs, s, t->binding, uh);
+                    }
+                }
+                mk_tex(qi, compute, uh, image);
+                bind_tex(cb, want, st, t->binding, (DkResHandle)uh, image);
+                continue;
+            }
             uint32_t h = c2_word(rs, ns, t->tex);
             if (t->kind == O2N_PACK_C2_SAMPLER) {
                 h |= c2_word(rs, ns, t->samp);

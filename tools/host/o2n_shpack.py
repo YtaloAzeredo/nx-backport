@@ -101,6 +101,8 @@ PACK_SCRATCH_SET = 0x80000000  # O2N_PACK_SCRATCH_SET
 C2_BANK, C2_END = 2, 0x968
 C2_ALONE, C2_SAMP_IMM = 0, 3
 POOL_ARRAY = 4096  # a texture or sampler array this long is the game's whole pool
+C2_UBO, C2_IMAGE, UBO_BANK0, UBO_SLOTS = 0x80, 0x40, 3, 16
+C2_MAX = 32
 
 
 def c2_texture(t):
@@ -124,6 +126,26 @@ def c2_texture(t):
     if sb != C2_BANK or 4 * o1 + 4 > C2_END:
         return None
     return kind, 4 * o0, 4 * o1
+
+
+def ubo_handle(t, image):
+    cs, h = t.get("cbuf_slot", -1), t["handle"] & 0xFFFFFFFF
+    if cs < 0 or t.get("array", 1) != 1:
+        return None
+    o0, o1, kind = h & 0x3FFF, (h >> 14) & 0x3FFF, h >> 28
+    tb = cs & 0xFFFF
+    sb = (cs >> 16) - 1 if cs >> 16 else tb
+    slot = tb - UBO_BANK0
+    if not 0 <= slot < UBO_SLOTS or kind > C2_SAMP_IMM or (image and kind != C2_ALONE):
+        return None
+    flags = C2_UBO | slot << 2 | (C2_IMAGE if image else 0) | kind
+    if kind == C2_ALONE:
+        return flags, 4 * o0, 0
+    if kind == C2_SAMP_IMM:
+        return flags, 4 * o0, o1
+    if sb != tb:
+        return None
+    return flags, 4 * o0, 4 * o1
 
 
 def slot_of(handle, base, limit):
@@ -226,6 +248,10 @@ def entry(meta, dksh):
                     else:
                         dropped += 1
                 continue
+            u = None if bound or t["binding"] >= MAX_TEX else ubo_handle(t, False)
+            if u:
+                c2.append((t["binding"], *u))
+                continue
             if bound:
                 dropped += 1
             else:
@@ -240,12 +266,18 @@ def entry(meta, dksh):
         bound = t.get("cbuf_slot", -1) < 0
         s = slot_of(t["handle"], 0x120, MAX_IMG) if bound else None
         if s is None or t["binding"] >= MAX_IMG:
+            u = None if bound or t["binding"] >= MAX_IMG else ubo_handle(t, True)
+            if u:
+                c2.append((t["binding"], *u))
+                continue
             if bound:
                 dropped += 1
             else:
                 skipped += 1
             continue
         im.append((t["binding"], s))
+    dropped += max(0, len(c2) - C2_MAX)
+    c2 = c2[:C2_MAX]
     flags = PACK_GS_PASSTHROUGH if meta.get("gs_passthrough") else 0
     hdr = struct.pack("<7Bx", st, len(cb), len(tx), len(im), len(sb), flags, len(c2))
     pairs = b"".join(struct.pack("<2B", b, s) for b, s in cb + tx + im + sb)

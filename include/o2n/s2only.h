@@ -59,6 +59,11 @@ uint32_t o2n_s2_opus_manager_initialize(void *manager, void *event, int rate, in
 uint32_t o2n_s2_opus_decoder_initialize(void *decoder, int rate, int channels, int64_t frame,
                                         void *manager);
 
+#define O2N_S2_AUDIO_DEVMGR_UNAVAILABLE 0xa99u
+#define O2N_S2_AUDIO_DEVICE_NAME_SIZE 256
+uint32_t o2n_s2_devmgr_initialize(void);
+void o2n_s2_audio_default_output(char *name);
+
 /* nn::nifm: the SDK functions the network profile hook calls. Boot finds
    them by name before the game runs; 0 when the game's SDK lacks one. */
 #define O2N_S2_NIFM_GENERAL_SERVICE                                                                \

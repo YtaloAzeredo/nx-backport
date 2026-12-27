@@ -1154,6 +1154,13 @@ const O2nHookDef g_o2n_gfx_hooks[] = {
     {"_ZN2nn3hid24SetNmousePointerPositionENS0_12NmouseHandleEii", FN(o2n_s2_nmouse_position)},
     {"_ZN2nn4chat10InitializeEv", FN(o2n_s2_chat_initialize)},
     {"_ZN2nn4chat10IsChattingEv", FN(o2n_s2_chat_is_chatting)},
+    /* The Switch 2 audio device manager (auddmg:u), which output streams
+       need (s2only.c): its SDK waits forever in sm. Initialize answers
+       the SDK's own result for it unreachable, so OpenOutputStream fails
+       and the game keeps its audio renderer output. */
+    {"_ZN2nn5audio6devmgr10InitializeEv", FN(o2n_s2_devmgr_initialize)},
+    {"_ZN2nn5audio29GetDefaultVirtualOutputDeviceEPNS0_15AudioDeviceNameE",
+     FN(o2n_s2_audio_default_output)},
     /* Sends Switch 2 IGeneralService command 101, which Switch 1 nifm lacks
        (s2only.c); GetCurrentProxySetting calls it. */
     {"_ZN2nn4nifm24GetCurrentNetworkProfileEPNS0_20NetworkProfileDataV2E",

@@ -98,6 +98,10 @@
 #define O2N_PACK_C2_SAMPLER 1u  /* ORed with the word at samp (a sampler handle) */
 #define O2N_PACK_C2_SAMP_ID 2u  /* ORed with the word at samp << 20 (a sampler ID) */
 #define O2N_PACK_C2_SAMP_IMM 3u /* ORed with samp << 20 (a constant sampler ID) */
+#define O2N_PACK_C2_UBO 0x80u
+#define O2N_PACK_C2_IMAGE 0x40u
+#define O2N_PACK_C2_KIND(k) ((k) & 3u)
+#define O2N_PACK_C2_UBO_SLOT(k) (((k) >> 2) & 0xFu)
 
 /* O2nPackHeader.gfx_scratch of a shader pack part: O2N_PACK_SCRATCH_SET |
    the most scratch per warp (per_warp_scratch_sz) any graphics module in
