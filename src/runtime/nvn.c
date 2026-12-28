@@ -1516,8 +1516,7 @@ static RawInit g_raw_init[RAW_INIT_MAX];
 static uint32_t g_raw_init_stamp;
 static uint64_t g_raw_init_done, g_raw_init_bytes, g_raw_init_again, g_raw_init_flushed,
     g_raw_init_rewritten, g_raw_init_overlaps, g_raw_init_grown, g_raw_taken,
-    g_raw_init_noted_flush, g_raw_init_big_logged, g_raw_init_again_rewritten,
-    g_raw_init_zero_lead;
+    g_raw_init_noted_flush, g_raw_init_big_logged, g_raw_init_again_rewritten;
 
 static RawTex g_raw[RAW_MAX];
 static uint32_t g_raw_n;
@@ -1578,32 +1577,6 @@ static uint64_t raw_sig(const uint8_t *p, uint64_t n)
 }
 
 static bool page_mapped(const void *p);
-
-static bool storage_has_data(const uint8_t *p, uint64_t n)
-{
-    if (pkg_sig(p, n)) {
-        return true;
-    }
-    uint64_t a = (uint64_t)(uintptr_t)p;
-    for (uint64_t o = 0; o < n;) {
-        uint64_t stop = ((a + o) | (O2N_GB_CHUNK - 1)) + 1 - a;
-        stop = stop < n ? stop : n;
-        if (page_mapped(p + o)) {
-            const volatile uint64_t *w = (const volatile uint64_t *)(p + o);
-            for (uint64_t i = 0, k = (stop - o) / 8; i < k; i += 8) {
-                uint64_t any = w[i];
-                for (uint64_t j = 1; j < 8 && i + j < k; j++) {
-                    any |= w[i + j];
-                }
-                if (any) {
-                    return true;
-                }
-            }
-        }
-        o = stop;
-    }
-    return false;
-}
 
 /* raw_sig, but only where every byte it reads is mapped: false (and nothing
    read) if a sample lies in memory never mapped or given back, which a read
@@ -1843,8 +1816,7 @@ static void raw_init(const NvnTex *t, uint64_t skip)
         return;
     }
     uint64_t kn = n - skip;
-    bool lead = pkg_sig(s + skip, kn < PKG_SAMPLE ? kn : PKG_SAMPLE) != 0;
-    if (!lead && !storage_has_data(s + skip, kn)) {
+    if (!pkg_sig(s + skip, kn < PKG_SAMPLE ? kn : PKG_SAMPLE)) {
         return; /* empty: the game fills it later, a flush converts it */
     }
     uint64_t cpu = (uint64_t)(uintptr_t)s, room = p->size - (uint64_t)t->off;
@@ -1878,7 +1850,6 @@ static void raw_init(const NvnTex *t, uint64_t skip)
         dcache_flush(s + from, n - from);
         g_raw_init_done++;
         g_raw_init_bytes += n - from;
-        g_raw_init_zero_lead += !lead;
         g_raw_init_grown += covered != 0;
     }
     raw_mark(s + skip, kn, &mark);
@@ -2095,7 +2066,7 @@ static void raw_summary(bool final)
     uint64_t idone = g_raw_init_done, ibytes = g_raw_init_bytes, iagain = g_raw_init_again,
              iflushed = g_raw_init_flushed, irewritten = g_raw_init_rewritten,
              ioverlaps = g_raw_init_overlaps, igrown = g_raw_init_grown, taken = g_raw_taken,
-             noted = g_raw_init_noted_flush, izero = g_raw_init_zero_lead;
+             noted = g_raw_init_noted_flush;
     uint32_t left = g_raw_n;
     show = show || (!final && idone + iagain != g_raw_init_logged);
     g_raw_logged = done;
@@ -2115,11 +2086,6 @@ static void raw_summary(bool final)
                  (unsigned long)idone, (unsigned long)(ibytes >> 20), (unsigned long)igrown,
                  (unsigned long)iagain, (unsigned long)taken, (unsigned long)ioverlaps,
                  (unsigned long)iflushed, (unsigned long)irewritten, (unsigned long)noted);
-        if (izero) {
-            O2N_INFO("NVN: tiled CPU data at init: %lu of the textures converted had only zeros "
-                     "in their first %u bytes (data further on)",
-                     (unsigned long)izero, PKG_SAMPLE);
-        }
     }
 }
 
@@ -4244,7 +4210,7 @@ static uint64_t tex_half(const NvnTex *t)
     if (!page_mapped(s + n - 1)) {
         return half_kept(NVN_HALF_KEPT_UNMAPPED);
     }
-    if (!storage_has_data(s, n)) {
+    if (!pkg_sig(s, n)) {
         return half_kept(NVN_HALF_KEPT_EMPTY);
     }
     if (half_raw_seen(p, off, n)) {

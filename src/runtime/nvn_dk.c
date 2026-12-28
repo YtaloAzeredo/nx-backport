@@ -5444,9 +5444,12 @@ static void cut_drop(uint32_t slot, NvnPoolHost *h, uint64_t off, uint64_t lead)
 #define HALF_PEND 8
 #define HALF_SEEN 64
 #define HALF_PARK 64
+#define HALF_SIGS 8u
+#define HALF_TOUCH_TOLD 4u
 typedef struct {
-    uint32_t slot;
+    uint32_t slot, pool;
     uint64_t addr, size, given, back;
+    uint64_t sig[HALF_SIGS];
 } HalfSeen;
 typedef struct {
     uint32_t pool;
@@ -5513,6 +5516,17 @@ static uint32_t half_block(NvnCall *c)
     return 0;
 }
 
+static uint64_t half_sig_at(const HalfSeen *e, uint32_t i)
+{
+    uint64_t lo = (e->addr + O2N_GB_CHUNK - 1) & ~(O2N_GB_CHUNK - 1);
+    uint64_t hi = (e->addr + e->size) & ~(O2N_GB_CHUNK - 1);
+    if (hi <= lo) {
+        return 0;
+    }
+    uint64_t n = (hi - lo) / O2N_GB_CHUNK;
+    return lo + (n * i / HALF_SIGS) * O2N_GB_CHUNK;
+}
+
 static bool half_take(NvnCall *c, uint32_t slot, NvnTexHost *h, NvnPoolHost *ph,
                       const NvnTex *t, bool off_page)
 {
@@ -5556,12 +5570,18 @@ static bool half_take(NvnCall *c, uint32_t slot, NvnTexHost *h, NvnPoolHost *ph,
     h->half_bytes = n;
     c->a[2] = h->gpu;
     c->a[5] = 1;
+    HalfSeen seen = {slot, h->pool, (uint64_t)(uintptr_t)ph->cpu + off, n, 0, 0, {0}};
+    for (uint32_t i = 0; !test && i < HALF_SIGS; i++) {
+        uint64_t at = half_sig_at(&seen, i);
+        seen.sig[i] = at ? o2n_gb_hash((const void *)(uintptr_t)at, O2N_GB_CHUNK) : 0;
+    }
     uint64_t got = 0;
     (void)chunks_drop(ph, off, n, &got);
     ph->dropped += got;
     if (test) {
         return true;
     }
+    seen.given = got;
     __atomic_add_fetch(&g_half_tex, 1, __ATOMIC_RELAXED);
     __atomic_add_fetch(&g_half_bytes, n, __ATOMIC_RELAXED);
     __atomic_add_fetch(&g_half_given, got, __ATOMIC_RELAXED);
@@ -5571,8 +5591,7 @@ static bool half_take(NvnCall *c, uint32_t slot, NvnTexHost *h, NvnPoolHost *ph,
     __atomic_add_fetch(&g_half_live_copy, h->ibytes, __ATOMIC_RELAXED);
     o2n_spin_lock(&g_half_lock);
     if (g_half_seen_n < HALF_SEEN) {
-        g_half_seen[g_half_seen_n++] =
-            (HalfSeen){slot, (uint64_t)(uintptr_t)ph->cpu + off, n, got, 0};
+        g_half_seen[g_half_seen_n++] = seen;
     }
     o2n_spin_unlock(&g_half_lock);
     static uint32_t logged;
@@ -5649,11 +5668,40 @@ static uint64_t half_out(const HalfSeen *e)
     return out;
 }
 
+static uint8_t g_half_probe[O2N_GB_CHUNK] __attribute__((aligned(64)));
+
+static void half_touch_log(const HalfSeen *e)
+{
+    uint32_t out = 0, same = 0, zero = 0, other = 0, lost = 0;
+    for (uint32_t i = 0; i < HALF_SIGS; i++) {
+        uint64_t at = half_sig_at(e, i);
+        if (!at || o2n_gb_is_out(&g_o2n_gb, at)) {
+            out++;
+        } else if (o2n_safe_copy(g_half_probe, (const void *)(uintptr_t)at, O2N_GB_CHUNK) != 0) {
+            lost++;
+        } else if (o2n_gb_hash(g_half_probe, O2N_GB_CHUNK) == e->sig[i]) {
+            same++;
+        } else {
+            bool z = true;
+            for (uint64_t k = 0; z && k < O2N_GB_CHUNK; k += 8) {
+                z = !*(const uint64_t *)(g_half_probe + k);
+            }
+            zero += z;
+            other += !z;
+        }
+    }
+    const NvnPoolHost *ph = e->pool && e->pool <= NVN_MAX_POOLS ? &g_nvn.pools[e->pool - 1] : NULL;
+    O2N_INFO("NVN: half-size texture %u: %lu of %lu KiB given back mapped again, pool %u %s; "
+             "%u chunks sampled: %u still given back, %u its data from init, %u zero, %u other, "
+             "%u unreadable",
+             e->slot, (unsigned long)(e->back >> 10), (unsigned long)(e->given >> 10), e->pool,
+             ph && ph->state == 1 ? "still live" : "gone", HALF_SIGS, out, same, zero, other, lost);
+}
+
 static void half_log(void)
 {
     static uint64_t last_tex, last_back;
     static uint32_t last_written, last_kept;
-    static bool told;
     uint64_t n = __atomic_load_n(&g_half_tex, __ATOMIC_RELAXED);
     uint32_t kept[NVN_HALF_KEPT_COUNT], kept_all = 0;
     for (uint32_t i = 0; i < NVN_HALF_KEPT_COUNT; i++) {
@@ -5663,30 +5711,28 @@ static void half_log(void)
     if (!n && !kept_all) {
         return;
     }
-    uint32_t first = 0;
-    uint64_t first_back = 0;
+    static uint32_t touch_told;
+    HalfSeen fresh[HALF_TOUCH_TOLD];
+    uint32_t nfresh = 0;
     o2n_spin_lock(&g_half_lock);
     for (uint32_t i = 0; i < g_half_seen_n; i++) {
         HalfSeen *e = &g_half_seen[i];
         uint64_t out = half_out(e), b = e->given > out ? e->given - out : 0;
         if (b > e->back) {
+            if (!e->back && touch_told + nfresh < HALF_TOUCH_TOLD) {
+                fresh[nfresh] = *e;
+                fresh[nfresh++].back = b;
+            }
             g_half_touched += e->back == 0;
             g_half_back += b - e->back;
             e->back = b;
-            if (!first) {
-                first = e->slot;
-                first_back = b;
-            }
         }
     }
     o2n_spin_unlock(&g_half_lock);
-    if (first && !told) {
-        told = true;
-        O2N_INFO("NVN: texture %u, kept at half size (texture_half_unmipped): %lu KiB of the "
-                 "storage it gave back is mapped again (the game or the GPU touched it; it reads "
-                 "zero there)",
-                 first, (unsigned long)(first_back >> 10));
+    for (uint32_t i = 0; i < nfresh; i++) {
+        half_touch_log(&fresh[i]);
     }
+    touch_told += nfresh;
     uint32_t written = __atomic_load_n(&g_nvn_half_written, __ATOMIC_RELAXED);
     if (n == last_tex && g_half_back == last_back && written == last_written &&
         kept_all == last_kept) {
@@ -5697,22 +5743,21 @@ static void half_log(void)
     last_written = written;
     last_kept = kept_all;
     O2N_INFO("memory: %lu textures kept at half size (texture_half_unmipped): %lu MiB of storage, "
-             "%lu MiB of it given back, %lu MiB of half images made on the CPU in %lu ms; %u "
-             "writes or targets after the give-back, %u copies skipped, %u textures with %lu "
-             "MiB given back mapped again",
+             "%lu MiB of it given back, %lu MiB of half images made on the CPU in %lu ms",
              (unsigned long)n,
              (unsigned long)(__atomic_load_n(&g_half_bytes, __ATOMIC_RELAXED) >> 20),
              (unsigned long)(__atomic_load_n(&g_half_given, __ATOMIC_RELAXED) >> 20),
              (unsigned long)(__atomic_load_n(&g_half_copy, __ATOMIC_RELAXED) >> 20),
              (unsigned long)(armTicksToNs(__atomic_load_n(&g_nvn_half_ticks, __ATOMIC_RELAXED)) /
-                             1000000),
+                             1000000));
+    O2N_INFO("memory:   half size: %u writes or targets after the give-back, %u copies skipped, "
+             "%u textures with %lu MiB given back mapped again",
              written, __atomic_load_n(&g_half_skipped, __ATOMIC_RELAXED), g_half_touched,
              (unsigned long)(g_half_back >> 20));
     if (kept_all) {
-        O2N_INFO("memory: %u textures that could be kept at half size kept their full size "
-                 "(texture_half_unmipped): %u by their layout, %u in a pool cached for the CPU, "
-                 "%u whose storage cannot be given back, %u not mapped whole, %u with no data "
-                 "yet, %u converted before, %u for no memory",
+        O2N_INFO("memory:   half size: %u textures kept their full size: %u by their layout, "
+                 "%u in a CPU-cached pool, %u not given back, %u not mapped whole, %u with no "
+                 "data yet, %u converted before, %u for no memory",
                  kept_all, kept[NVN_HALF_KEPT_LAYOUT], kept[NVN_HALF_KEPT_CACHED],
                  kept[NVN_HALF_KEPT_DROP], kept[NVN_HALF_KEPT_UNMAPPED], kept[NVN_HALF_KEPT_EMPTY],
                  kept[NVN_HALF_KEPT_RAW], kept[NVN_HALF_KEPT_BLOCK]);
@@ -11408,7 +11453,9 @@ void o2n_nvn_rx_first_image(void)
 #define DD_SBUF_DESC_MAX (256u << 10)
 #define DD_STREAM_ZERO_BYTES 16u
 
-enum { DD_TAG_REC = 1, DD_TAG_MEM = 2, DD_TAG_PRESENT = 3, DD_TAG_TEX = 4 };
+enum { DD_TAG_REC = 1, DD_TAG_MEM = 2, DD_TAG_PRESENT = 3, DD_TAG_TEX = 4, DD_TAG_GPU = 5 };
+#define DD_GPU_BYTES (8u << 20)
+#define DD_GPU_MAX 512u
 #define DD_TEX_MAX 512u
 #define DD_TEX_BYTES (8u << 20)
 #define DD_TEX_TOTAL (48ull << 20) /* all of a dump's texels: the card write stalls the game */
@@ -11438,6 +11485,10 @@ typedef struct {
     int32_t first;
     uint32_t queue;
 } DdMem;
+typedef struct {
+    uint32_t queue, kind, slot, size;
+    uint64_t present, record, addr, at, gen;
+} DdGpu;
 
 typedef struct {
     uint32_t slot, w, h, fmt;
@@ -11481,6 +11532,12 @@ static struct {
     uint8_t *ibuf;  /* DD_IDX_MAX: a draw's indices, copied once (uncached pools) */
     DdRing *ring;   /* DD_RING entries while armed with a trigger, else NULL */
     uint32_t ring_n; /* entries written so far (the ring holds the last DD_RING) */
+    DkMemBlock gmb, gdead;
+    uint64_t gdead_at;
+    const uint8_t *gcpu;
+    uint64_t ggpu, gused, ggen;
+    uint32_t ngpu, gskipped;
+    DdGpu gpu[DD_GPU_MAX];
 } g_dd;
 
 /* The record extras of the draw dump (g_rx), after each change of its
@@ -11695,9 +11752,64 @@ static void dd_texels(void)
     O2N_INFO("NVN draw dump: %u of %u textures its draws used read back", got, g_dd.ntex);
 }
 
+static void dd_gpu_copy(const NvnQueueHost *q, uint32_t kind, uint32_t slot, uint64_t gpu,
+                        uint32_t n)
+{
+    if (!g_dd.gmb || !gpu || !n) {
+        return;
+    }
+    for (uint32_t i = g_dd.ngpu; i-- > 0;) {
+        const DdGpu *e = &g_dd.gpu[i];
+        if (e->addr == gpu && e->size == n && e->gen == g_dd.ggen &&
+            e->present == g_presents_seen) {
+            return;
+        }
+    }
+    uint32_t take = (n + 15u) & ~15u;
+    if (g_dd.ngpu >= DD_GPU_MAX || g_dd.gused + take > DD_GPU_BYTES) {
+        g_dd.gskipped++;
+        return;
+    }
+    dkCmdBufBarrier(q->cb, DkBarrier_Full, 0);
+    dkCmdBufCopyBuffer(q->cb, gpu, g_dd.ggpu + g_dd.gused, n);
+    g_dd.gpu[g_dd.ngpu++] = (DdGpu){(uint32_t)(q - g_nvn.queues) + 1, kind, slot, n,
+                                    g_presents_seen, q->records, gpu, g_dd.gused, g_dd.ggen};
+    g_dd.gused += take;
+}
+
+static void dd_gpu_out(void)
+{
+    if (!g_dd.gmb) {
+        return;
+    }
+    for (uint32_t i = 0; i < NVN_MAX_QUEUES; i++) {
+        if (g_nvn.queues[i].q) {
+            dkQueueWaitIdle(g_nvn.queues[i].q);
+        }
+    }
+    uint8_t *buf = malloc(DD_SBUF_DESC_MAX);
+    for (uint32_t i = 0; buf && i < g_dd.ngpu; i++) {
+        const DdGpu *e = &g_dd.gpu[i];
+        memcpy(buf, g_dd.gcpu + e->at, e->size);
+        dd_entry(DD_TAG_GPU, e, sizeof(*e), buf, e->size);
+    }
+    free(buf);
+    O2N_INFO("NVN draw dump: %u buffers found by descriptors copied by the GPU where draws and "
+             "dispatches read them (%lu KiB; %u left out)",
+             g_dd.ngpu, (unsigned long)(g_dd.gused >> 10), g_dd.gskipped);
+    g_dd.gdead = g_dd.gmb;
+    g_dd.gdead_at = g_presents_seen + 2;
+    g_dd.gmb = NULL;
+    g_dd.gcpu = NULL;
+    g_dd.ngpu = 0;
+    g_dd.gused = 0;
+}
+
 static void dd_close(void)
 {
     dd_flush(); /* the records are on the card before the read-back starts */
+    dd_gpu_out();
+    dd_flush();
     dd_texels();
     dd_flush();
     bool ok = !g_dd.failed;
@@ -11744,6 +11856,14 @@ static void dd_start(uint64_t n)
     g_dd.state = 2;
     g_dd.t0 = armGetSystemTick();
     g_dd.from = n;
+    DkMemBlockMaker mm;
+    dkMemBlockMakerDefaults(&mm, g_nvn.dev, DD_GPU_BYTES);
+    mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuUncached;
+    g_dd.gmb = memblock_create(&mm);
+    g_dd.gcpu = g_dd.gmb ? dkMemBlockGetCpuAddr(g_dd.gmb) : NULL;
+    g_dd.ggpu = g_dd.gmb ? dkMemBlockGetGpuAddr(g_dd.gmb) : 0;
+    g_dd.ngpu = g_dd.gskipped = 0;
+    g_dd.gused = 0;
     if (g_dd.trig) {
         g_dd.to = n + g_dd.frames;
     }
@@ -11857,6 +11977,15 @@ static void dd_present_step(uint64_t n);
 /* At every game present n: arms, starts and ends the dump. */
 static void dd_present(uint64_t n)
 {
+    if (g_dd.gdead && n >= g_dd.gdead_at) {
+        for (uint32_t i = 0; i < NVN_MAX_QUEUES; i++) {
+            if (g_nvn.queues[i].q) {
+                dkQueueWaitIdle(g_nvn.queues[i].q);
+            }
+        }
+        dkMemBlockDestroy(g_dd.gdead);
+        g_dd.gdead = NULL;
+    }
     g_dd.t0 = armGetSystemTick();
     dd_present_step(n);
     dd_rx_update();
@@ -12090,7 +12219,8 @@ static void dd_vb(const NvnQueueHost *q, uint32_t op, const void *pl)
 
 static void dd_desc_sbufs(const NvnQueueHost *q, uint32_t dk_stage, uint32_t ns)
 {
-    const NvnProgHost *p = nvn_prog_host(q->rs.gprog[dk_stage]);
+    const NvnProgHost *p =
+        nvn_prog_host(dk_stage == DkStage_Compute ? q->rs.cprog : q->rs.gprog[dk_stage]);
     for (uint32_t i = 0; p && p->state == 1 && i < p->n; i++) {
         const NvnShader *sh = p->sh[i];
         for (uint32_t k = 0; sh && sh->dk_stage == dk_stage && k < sh->nsbuf; k++) {
@@ -12106,6 +12236,7 @@ static void dd_desc_sbufs(const NvnQueueHost *q, uint32_t dk_stage, uint32_t ns)
             const void *cpu = d.pool ? g_nvn.pools[d.pool - 1].cpu + (d.addr & 0xFFFFFFFFull)
                                      : NULL;
             dd_mem_at(q, DD_MEM_SSBO_DESC, ns << 8 | sh->sbuf[k].binding, d.gpu, cpu, n, 0, 0);
+            dd_gpu_copy(q, DD_MEM_SSBO_DESC, ns << 8 | sh->sbuf[k].binding, d.gpu, n);
         }
     }
 }
@@ -12179,8 +12310,28 @@ static void dd_record(const NvnQueueHost *q, uint32_t op, const void *pl, uint32
         }
         return;
     }
+    if (op == OP_DISPATCH || op == OP_DISPATCH_INDIRECT) {
+        for (uint32_t slot = 0; slot < 16; slot++) {
+            uint64_t a = q->rs.ubo[NVN_STAGE_COMPUTE][slot][0];
+            uint64_t n = q->rs.ubo[NVN_STAGE_COMPUTE][slot][1];
+            if (a && n) {
+                dd_mem(q, DD_MEM_UBO, NVN_STAGE_COMPUTE << 8 | slot, a,
+                       n < DD_UBO_MAX ? (uint32_t)n : DD_UBO_MAX, 0, 0);
+            }
+            a = q->rs.ssbo[NVN_STAGE_COMPUTE][slot][0];
+            n = q->rs.ssbo[NVN_STAGE_COMPUTE][slot][1];
+            if (a && n) {
+                dd_mem(q, DD_MEM_SSBO, NVN_STAGE_COMPUTE << 8 | slot, a,
+                       n < DD_UBO_MAX ? (uint32_t)n : DD_UBO_MAX, 0, 0);
+            }
+        }
+        dd_desc_sbufs(q, DkStage_Compute, NVN_STAGE_COMPUTE);
+        g_dd.ggen++;
+        return;
+    }
     bool indirect = op == OP_DRAW_INDIRECT || op == OP_DRAW_IDX_INDIRECT;
     if (op != OP_DRAW && op != OP_DRAW_IDX && !indirect) {
+        g_dd.ggen += op == OP_BARRIER;
         return;
     }
     /* Vertex rows [lo, hi] and instance rows [ilo, ihi] (before the divisor). */

@@ -198,8 +198,12 @@ O `CHANGELOG.md` é o histórico do Ounce2NX até a 0.1.6, mantido como está.
   (`nn.memory.MaxCommitIterations`, `nn.memory.CommitIterationSleepTime`),
   as leituras terminam na ordem em que o carregador pediu
   (`s.IoDispatcherSortRequestsByOffset = 0`), e o pool de streaming de
-  texturas cai para 128 MiB. Testes em `tests/test_cvarpack.py`, com um pak
-  montado no próprio teste.
+  texturas cai para 128 MiB. A partida também puxa uns cem níveis de outras
+  regiões ao mesmo tempo (o sistema de level sets do jogo e as LevelSequences
+  que o núcleo importa; não há cvar nem ini que escolha menos): depois do
+  primeiro segundo, um pedido de nível por vez
+  (`s.MaxLevelRequestsAtOnceWhileInMatch = 1`). Testes em
+  `tests/test_cvarpack.py`, com um pak montado no próprio teste.
 - **Runtime, lista de shaders faltando:** no original, o
   `shaders-missing.txt` só era aberto (e esvaziado) quando o primeiro shader
   faltava, então uma rodada sem faltas deixava a lista de uma rodada
@@ -220,18 +224,18 @@ O `CHANGELOG.md` é o histórico do Ounce2NX até a 0.1.6, mantido como está.
   execução. O log de memória e o censo de texturas mostram quantas
   texturas foram reduzidas e quantos MiB voltaram. O perfil do Orbitals
   liga a chave: no menu, 18 texturas assim somam 304 MiB.
-- **Runtime, texturas que começam com zeros:** no original, uma textura
-  cujos primeiros 4 KiB de armazenamento eram zero contava como vazia no
-  `nvnTextureInitialize`: não era convertida do tiling do Switch 2 ali e
-  ficava à espera de um flush, que um jogo como o Orbitals nunca faz (atlas
-  de interface com o canto transparente ficavam com blocos de 32 bytes
-  trocados). Agora, com esses 4 KiB zerados, o resto do armazenamento é
-  lido, só onde está mapeado, antes de dar a textura por vazia
-  (`storage_has_data` em `src/runtime/nvn.c`, usada por `raw_init` e por
-  `tex_half`). O log conta essas conversões, e o `texture_half_unmipped`
-  passa a dizer por que uma textura elegível ficou no tamanho cheio. O
-  autoteste das texturas pela metade usa uma textura com os primeiros 8 KiB
-  zerados.
+- **Runtime, diagnóstico das texturas pela metade:** o log diz por que uma
+  textura elegível ao `texture_half_unmipped` ficou no tamanho cheio
+  (layout, pool com cache de CPU, armazenamento que não pode ser devolvido,
+  não mapeado inteiro, sem dados ainda, já convertida, sem memória). Na
+  redução, o runtime guarda a assinatura de 8 chunks do armazenamento; quando
+  parte do que foi devolvido volta a ser mapeada, as primeiras 4 texturas
+  ganham uma linha dizendo se o pool ainda existe e se esses chunks têm os
+  dados de antes, zeros ou outros dados (`half_touch_log` em
+  `src/runtime/nvn_dk.c`). Uma tentativa de ler o armazenamento inteiro
+  quando os primeiros 4 KiB são zero (para converter e reduzir atlas com o
+  canto transparente) foi desfeita: no Orbitals, a rodada em que ela entrou
+  foi a primeira com os retratos da seleção de personagens quebrados.
 - **Runtime, dump de draws (`drawdump.txt`):** o dump passa a levar os
   storage buffers que um shader acha por descritores num uniform buffer
   (tipo de memória 9, `DD_MEM_SSBO_DESC`, até 256 KiB cada, com a binding
@@ -240,6 +244,12 @@ O `CHANGELOG.md` é o histórico do Ounce2NX até a 0.1.6, mantido como está.
   uniform buffer, que agora também são lidas de volta (`dd_desc_sbufs` e
   `dd_record` em `src/runtime/nvn_dk.c`). No Orbitals, é o que falta para
   conferir no PC os dados de instância do GPUScene que o fundo do menu lê.
+  Como a CPU lê esses buffers antes de a GPU rodar o quadro, cada um também
+  é copiado pela GPU no ponto da lista em que a draw ou o dispatch o lê (até
+  8 MiB e 512 cópias por dump, uma por buffer entre dois dispatches ou
+  barreiras) e gravado no fim, depois de a GPU parar (registro de tag 5,
+  `dd_gpu_copy` e `dd_gpu_out`). Os dispatches passam a levar os uniform
+  buffers, storage buffers e buffers por descritores do estágio de compute.
 - **Runtime, texturas por tipo:** a lista das maiores texturas ganhou uma
   linha que soma as vivas por tipo: 2D de um nível que o jogo preenche
   (interface), 2D de um nível que ele renderiza, profundidade, 2D com
