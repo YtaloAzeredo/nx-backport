@@ -975,6 +975,7 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
     gi->map_headroom_mib = 128;
     gi->shader_prefetch_mib = 0;
     gi->reclaim_urgent_below_mib = 0;
+    gi->read_low_memory_mib = 0;
     gi->memory_wait_wake = false;
     gi->gs_fold = O2N_GS_FOLD_ON;
     gi->caller_prio_own = 1;
@@ -1145,6 +1146,12 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             int on = lookup(val, k_onoff, 2);
             gi->memory_wait_wake = on == 1;
             if (on < 0 && !gi->mem_bad_line) {
+                gi->mem_bad_line = lineno;
+            }
+        } else if (strcmp(key, "read_low_memory_mib") == 0) {
+            if (parse_u64(val, &u) && u <= 1024) {
+                gi->read_low_memory_mib = (uint32_t)u;
+            } else if (!gi->mem_bad_line) {
                 gi->mem_bad_line = lineno;
             }
         } else if (strcmp(key, "reclaim_urgent_below_mib") == 0) {

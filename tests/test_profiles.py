@@ -34,6 +34,7 @@ POOL_FREE_SITES = {
 TBNZ_W0_BIT0_MASK = 0xFFF8001F
 TBNZ_W0_BIT0 = 0x37000000
 NOP = 0xD503201F
+READ_LOW_MEMORY_MIB = 192
 
 
 def profile_keys(folder: Path) -> dict[str, str]:
@@ -121,6 +122,22 @@ class ProfilesTest(unittest.TestCase):
                 self.assertEqual(old, word, "0x%08x" % old)
                 self.assertEqual(old & TBNZ_W0_BIT0_MASK, TBNZ_W0_BIT0, "0x%08x" % old)
                 self.assertEqual(new, NOP, "0x%08x" % new)
+
+    def test_orbitals_reads_wait_while_memory_is_short(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            copy = Path(tmp) / "orbitals"
+            shutil.copytree(GAMES / "orbitals", copy, ignore=shutil.ignore_patterns("local.ini"))
+            game_ini = Path(tmp) / "game.ini"
+            result = subprocess.run(
+                [sys.executable, "-I", "scripts/sdftp.py", "write-ini", str(copy), str(game_ini)],
+                cwd=REPO,
+                capture_output=True,
+                encoding="utf-8",
+                timeout=120,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            lines = game_ini.read_text().splitlines()
+            self.assertIn("read_low_memory_mib = %d" % READ_LOW_MEMORY_MIB, lines)
 
 
 if __name__ == "__main__":

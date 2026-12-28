@@ -158,7 +158,37 @@ O `CHANGELOG.md` é o histórico do Ounce2NX até a 0.1.6, mantido como está.
   até 24 quadros, e a chave usa os 8 primeiros. A tabela tem 512 cadeias;
   cheia, a cadeia nova toma o lugar da menor e herda os bytes dela. Cada
   linha diz até quanto pode ser dessas cadeias trocadas. As pilhas do log
-  passam de 12 para 24 quadros.
+  passam de 12 para 24 quadros. Cada pedaço de 64 KiB da região de alias
+  guarda qual cadeia o mapeou, então um `UnmapPhysicalMemory` sai da cadeia
+  dona, e cada linha diz quanto dela ainda está mapeado, quanto saiu e o
+  maior mapeamento dela; o que não é de cadeia nenhuma aparece no total.
+- **Runtime, ordem das leituras:** o original só listava os arquivos lidos
+  e as últimas leituras perto de um endereço. Agora o status final também
+  lista as últimas 16384 leituras do jogo em ordem, com as leituras
+  seguidas do mesmo arquivo juntas (`o2n_romfs_io_log_order` em
+  `src/runtime/romfs_io.c`).
+- **Runtime, leituras com pouca memória:** chave nova `read_low_memory_mib`
+  (0 a 1024, padrão 0, desligada). Com menos memória livre que isso, uma
+  leitura de 128 KiB ou mais espera, em passos de 10 ms e até 500 ms, o
+  jogo liberar o que já leu. O status diz quantas esperaram e por quanto
+  tempo (`src/runtime/romfs_io.c`, chave em `src/common/config.c`). O
+  perfil do Orbitals usa 192.
+- **Runtime, texturas por tipo:** a lista das maiores texturas ganhou uma
+  linha que soma as vivas por tipo: 2D de um nível que o jogo preenche
+  (interface), 2D de um nível que ele renderiza, profundidade, 2D com
+  mipmaps, comprimidas em blocos e o resto (3D, arrays, cubos,
+  multisample) (`top_class_log` em `src/runtime/nvn_dk.c`).
+- **Shaders, atributos de vértice acima de 15:** o uam só aceita as posições
+  0 a 15 para entradas de vértice, e o tradutor usa a posição do atributo do
+  jogo, que vai até 31. Esses shaders não compilavam. Agora o build move
+  cada entrada acima de 15 para a menor posição livre abaixo de 16 e grava
+  os pares no `.json` do shader (`remap_attrs` em
+  `tools/shaders/o2n_shbuild.py`). O pacote leva os pares numa flag nova da
+  entrada (`O2N_PACK_ATTR_REMAP` em `include/o2n/nvn_pack.h`, escritos por
+  `tools/host/o2n_shpack.py`), e o runtime liga o atributo do jogo na
+  posição nova enquanto esse shader está ligado (`vattrib_bind` e
+  `vremap_set` em `src/runtime/nvn_dk.c`). Pacotes antigos continuam
+  valendo: o byte usado era sempre 0.
 - **Runtime, memória dos pools:** o censo de texturas e buffers por pool só
   aparecia no log de jogos com memória preguiçosa. Agora a lista das maiores
   texturas vem com o total de todos os pools (texturas e buffers vivos,

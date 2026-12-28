@@ -702,6 +702,7 @@ typedef struct {
 
 /* What a translated shader binds, from the shader pack. */
 #define NVN_SH_MAX_BIND 32
+#define NVN_SH_MAX_REMAP 16 /* o2n/nvn_pack.h O2N_PACK_ATTR_REMAP_MAX */
 typedef struct {
     uint8_t binding, slot;
 } NvnBind;
@@ -744,6 +745,10 @@ typedef struct {
        logged that a program needs more than it forwards. */
     uint32_t attr_in, attr_out;
     uint8_t gs_pt, gs_short;
+    /* A vertex shader's game attributes read at other locations
+       ({attribute, location}, o2n/nvn_pack.h O2N_PACK_ATTR_REMAP). */
+    uint8_t nremap;
+    uint8_t remap[NVN_SH_MAX_REMAP][2];
     /* The hardware header's system values: a pixel shader's inputs (byte
        0x17: bit 0 primitive id, 1 layer, 2 viewport index); another
        stage's outputs (byte 0x35: the same bits, 3 point size) and clip
@@ -840,6 +845,12 @@ typedef struct {
     uint64_t vbuf_addr[16];
     uint32_t vattr[32];
     uint32_t nvattr;
+    /* The attribute state as the game last gave it, and the bound vertex
+       shader's attribute remap (NvnShader.remap) it is sent with: a
+       program bind that changes the remap sends the state again. */
+    uint32_t vattr_game[32];
+    uint8_t nvattr_game, nvremap;
+    uint8_t vremap[NVN_SH_MAX_REMAP][2];
     /* vtx_check found these good: checked again only after an attribute
        state or a vertex buffer bind at address 0. */
     uint8_t vtx_ok;

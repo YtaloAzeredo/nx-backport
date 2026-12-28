@@ -149,6 +149,13 @@ NVN2_STAGE_INDEX = {"vs": 0, "hs": 1, "ds": 2, "gs": 3, "ps": 4}
 GS_INPUT = "triangles"
 NVN2_STAGE_BANK = 25
 PRECISE = re.compile(r"\bprecise\s+")
+# uam takes vertex attribute locations 0..15 (Mesa's 16 generic attributes);
+# the GPU and deko3d have 32. A vertex shader reading one past 15 reads it at
+# a location it leaves free instead, and its entry in the pack says which
+# (include/o2n/nvn_pack.h O2N_PACK_ATTR_REMAP): the runtime binds the game's
+# attribute there.
+UAM_ATTRS = 16
+ATTR_DECL = re.compile(rb"^layout \(location = (\d+)\) in (\w+) in_attr(\d+);$", re.M)
 HOIST_OFF = "QueryHostConditionalHoist"  # the step the second version is built without
 TXQ_NAME = re.compile(r"textureSize\((\w+_t_tcb_([0-9A-Fa-f]+))")
 KEY = re.compile(r"[0-9a-f]{16}")
@@ -911,13 +918,76 @@ def glsl_gz(opts, key):
     return os.path.join(opts.work, "glsl", key + ".glsl.gz")
 
 
+def remap_attrs(data):
+    """(source, [[location, new location], ...]): a vertex shader's inputs
+    at locations UAM_ATTRS and up moved to the lowest locations it leaves
+    free, in order; the source as it is and [] when none is past the limit
+    or too few are free."""
+    decls = ATTR_DECL.findall(data)
+    used = {int(m[0]) for m in decls}
+    high = sorted(loc for loc in used if loc >= UAM_ATTRS)
+    free = [loc for loc in range(UAM_ATTRS) if loc not in used]
+    if not high or len(high) > len(free):
+        return data, []
+    to = dict(zip(high, free))
+
+    def move(m):
+        loc = int(m.group(1))
+        if loc not in to:
+            return m.group(0)
+        return b"layout (location = %d) in %s in_attr%s;" % (to[loc], m.group(2), m.group(3))
+
+    return ATTR_DECL.sub(move, data), [[loc, to[loc]] for loc in high]
+
+
+def remap_glsl(opts, key, data):
+    """data with remap_attrs applied when key is a vertex shader that needs
+    it, its pairs then written to glsl/<key>.json (attr_remap)."""
+    if not any(int(m[0]) >= UAM_ATTRS for m in ATTR_DECL.findall(data)):
+        return data
+    path = os.path.join(opts.work, "glsl", key + ".json")
+    meta = read_json(path)
+    if not isinstance(meta, dict) or meta.get("stage") != "vs":
+        return data
+    out, pairs = remap_attrs(data)
+    if not pairs:
+        return data
+    meta["attr_remap"] = pairs
+    with open(path + ".tmp", "w") as f:
+        json.dump(meta, f, indent=2)
+    os.replace(path + ".tmp", path)
+    return out
+
+
+def remap_stored(opts, jobs):
+    """remap_glsl on the stored GLSL of jobs' vertex shaders (one translated
+    before the remap existed); how many it changed."""
+
+    def one(key):
+        data = read_glsl(opts, key)
+        if data is None:
+            return 0
+        out = remap_glsl(opts, key, data)
+        if out == data:
+            return 0
+        tmp = glsl_gz(opts, key) + ".tmp"
+        with open(tmp, "wb") as f:
+            f.write(gzip.compress(out, 6, mtime=0))
+        os.replace(tmp, glsl_gz(opts, key))
+        return 1
+
+    keys = [j["key"] for j in jobs if j.get("stage") == "vs"]
+    with cf.ThreadPoolExecutor(getattr(opts, "j", 1) or 1) as ex:
+        return sum(ex.map(one, keys))
+
+
 def pack_glsl(opts, key):
     """glsl/<key>.glsl -> glsl/<key>.glsl.gz, if the plain file is there."""
     plain = os.path.join(opts.work, "glsl", key + ".glsl")
     if not os.path.exists(plain):
         return
     with open(plain, "rb") as f:
-        data = f.read()
+        data = remap_glsl(opts, key, f.read())
     tmp = glsl_gz(opts, key) + ".tmp"
     with open(tmp, "wb") as f:
         f.write(gzip.compress(data, 6, mtime=0))
@@ -1681,6 +1751,7 @@ def second_version(opts, jobs, comp, fails, redo):
           (len(new), " (%d done before a stop)" % resumed if resumed else ""), flush=True)
     translate(bo, new, bfails, log=stamped != bo.tools["xlate"])
     finish_translation(bo.work, bo.tools)
+    remap_stored(bo, [j for j in bjobs if j["key"] not in bfails])
 
     def same(j):  # a GLSL equal to the first version's is not kept
         k = j["key"]
@@ -1818,6 +1889,10 @@ def main():
         translate(opts, clamped, fails)
         redo.update(j["key"] for j in clamped)
         save_jobs(opts, jobs)
+    moved = remap_stored(opts, [j for j in jobs if j["key"] not in fails])
+    if moved:
+        print("o2n_shbuild: %d vertex shader(s) read attributes past location %d at free "
+              "locations below it (attr_remap)" % (moved, UAM_ATTRS - 1), flush=True)
     comp = {}
     compile_all(opts, comp, [j for j in jobs if j["key"] not in fails])
     retried = txq_retry(opts, jobs, comp, fails) | sbuf_retry(opts, jobs, comp, fails)

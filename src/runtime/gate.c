@@ -1420,6 +1420,22 @@ static uint32_t g_phys_fail_logged, g_phys_big_logged, g_phys_oom_logged;
 #define PHYS_FAIL_LOGGED 8u /* then every 64th failure */
 #define MAP_SITES_SHOWN 32u
 static O2nMapSites g_map_sites;
+/* Which chain mapped each 64 KiB of the alias region (where the game's
+   MapPhysicalMemory maps go), so an unmap is taken off that chain. */
+#define MAP_OWNER_CHUNKS ((64ull << 30) >> O2N_MAPSITE_CHUNK_SHIFT)
+static uint16_t g_map_owner[MAP_OWNER_CHUNKS];
+static uint32_t g_map_owner_set;
+
+static void map_owner_setup(void)
+{
+    if (__atomic_load_n(&g_map_owner_set, __ATOMIC_ACQUIRE) ||
+        __atomic_exchange_n(&g_map_owner_set, 1u, __ATOMIC_ACQ_REL)) {
+        return;
+    }
+    uint64_t base = raw_info(2), chunks = raw_info(3) >> O2N_MAPSITE_CHUNK_SHIFT;
+    o2n_mapsite_own(&g_map_sites, g_map_owner, base,
+                    chunks < MAP_OWNER_CHUNKS ? chunks : MAP_OWNER_CHUNKS);
+}
 #define PHYS_QUERY_MAX 256u
 
 /* Bytes of [addr, addr + size) the kernel has mapped (any state but free);
@@ -1481,11 +1497,12 @@ static uint32_t map_chain(uint64_t first, uint64_t game_fp, uint64_t *at)
 static void map_sites_report(void)
 {
     const O2nMapSites *t = &g_map_sites;
-    uint64_t chains = 0, bytes = __atomic_load_n(&t->other_bytes, __ATOMIC_RELAXED);
+    uint64_t chains = 0, bytes = __atomic_load_n(&t->other_bytes, __ATOMIC_RELAXED), freed = 0;
     for (uint32_t i = 0; i < O2N_MAPSITE_SLOTS; i++) {
         if (__atomic_load_n(&t->slot[i].ready, __ATOMIC_ACQUIRE)) {
             chains++;
             bytes += __atomic_load_n(&t->slot[i].bytes, __ATOMIC_RELAXED);
+            freed += __atomic_load_n(&t->slot[i].freed, __ATOMIC_RELAXED);
         }
     }
     if (!bytes) {
@@ -1493,12 +1510,16 @@ static void map_sites_report(void)
     }
     uint32_t top[MAP_SITES_SHOWN];
     uint32_t n = o2n_mapsite_top(t, top, MAP_SITES_SHOWN);
-    O2N_INFO("game memory by caller: %lu MiB mapped in all (unmaps not taken off) from %lu call "
-             "chains told apart by their first %u frames; %lu times a new chain took the place "
-             "of the smallest in the table's %u, and %lu MiB in %lu maps went uncounted by chain "
-             "while another took one; the largest %u follow (frames past #%u are the first "
-             "chain's)",
+    O2N_INFO("game memory by caller: %lu MiB mapped in all from %lu call chains told apart by "
+             "their first %u frames, %lu MiB of it unmapped since and taken off its chain (%lu "
+             "MiB more in %lu unmaps was no chain's: outside the table, or its chain lost its "
+             "place); %lu times a new chain took the place of the smallest in the table's %u, "
+             "and %lu MiB in %lu maps went uncounted by chain while another took one; the "
+             "largest %u by bytes mapped follow (frames past #%u are the first chain's)",
              (unsigned long)(bytes >> 20), (unsigned long)chains, O2N_MAPSITE_KEY_DEPTH,
+             (unsigned long)(freed >> 20),
+             (unsigned long)(__atomic_load_n(&t->lost_bytes, __ATOMIC_RELAXED) >> 20),
+             (unsigned long)__atomic_load_n(&t->lost_frees, __ATOMIC_RELAXED),
              (unsigned long)__atomic_load_n(&t->evictions, __ATOMIC_RELAXED), O2N_MAPSITE_SLOTS,
              (unsigned long)(__atomic_load_n(&t->other_bytes, __ATOMIC_RELAXED) >> 20),
              (unsigned long)__atomic_load_n(&t->other_maps, __ATOMIC_RELAXED), n,
@@ -1516,11 +1537,18 @@ static void map_sites_report(void)
             continue;
         }
         char line[O2N_LOG_LONG_MAX - 64];
+        uint64_t sb = __atomic_load_n(&s->bytes, __ATOMIC_RELAXED),
+                 sf = __atomic_load_n(&s->freed, __ATOMIC_RELAXED);
         o2n_snprintf(line, sizeof(line),
-                     "game memory by caller %u: %lu KiB in %lu maps (up to %lu KiB in %lu of "
-                     "them chains it took the place of):",
-                     k + 1, (unsigned long)(__atomic_load_n(&s->bytes, __ATOMIC_RELAXED) >> 10),
+                     "game memory by caller %u: %lu KiB live of %lu KiB in %lu maps (%lu KiB "
+                     "unmapped in %lu unmaps; the largest map %lu KiB; up to %lu KiB in %lu of "
+                     "the maps chains it took the place of):",
+                     k + 1, (unsigned long)((sb > sf ? sb - sf : 0) >> 10),
+                     (unsigned long)(sb >> 10),
                      (unsigned long)__atomic_load_n(&s->maps, __ATOMIC_RELAXED),
+                     (unsigned long)(sf >> 10),
+                     (unsigned long)__atomic_load_n(&s->frees, __ATOMIC_RELAXED),
+                     (unsigned long)(__atomic_load_n(&s->big, __ATOMIC_RELAXED) >> 10),
                      (unsigned long)(__atomic_load_n(&s->err_bytes, __ATOMIC_RELAXED) >> 10),
                      (unsigned long)__atomic_load_n(&s->err_maps, __ATOMIC_RELAXED));
         for (uint32_t j = 0; j < depth; j++) {
@@ -1613,7 +1641,9 @@ static void phys_call(uint32_t n, const uint64_t *in, uint64_t *r, uint64_t site
         __atomic_add_fetch(&p->maps, 1, __ATOMIC_RELAXED);
         if (added) {
             uint64_t at[O2N_MAPSITE_DEPTH];
-            o2n_mapsite_add(&g_map_sites, at, map_chain(first, game_fp, at), added);
+            map_owner_setup();
+            o2n_mapsite_add(&g_map_sites, at, map_chain(first, game_fp, at), in[0], in[1],
+                            added);
         }
         uint64_t peak = __atomic_load_n(&p->peak, __ATOMIC_RELAXED);
         while (now > peak && !__atomic_compare_exchange_n(&p->peak, &peak, now, true,
@@ -1640,6 +1670,9 @@ static void phys_call(uint32_t n, const uint64_t *in, uint64_t *r, uint64_t site
                                             __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
         }
         __atomic_add_fetch(&p->unmaps, 1, __ATOMIC_RELAXED);
+        if (gone) {
+            o2n_mapsite_free(&g_map_sites, in[0], in[1], gone);
+        }
         if (gone >= PHYS_BIG_MAP &&
             __atomic_fetch_add(&g_phys_big_logged, 1, __ATOMIC_RELAXED) < PHYS_BIG_LOGGED) {
             o2n_gate_describe(site, where, sizeof(where));

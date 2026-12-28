@@ -48,6 +48,14 @@ typedef struct {
 static O2nSpin g_lazy_lock = O2N_SPIN_INIT;
 static Slot g_slot[O2N_ROMFS_LAZY_OPEN];
 static uint32_t g_hand, g_lazy_opens, g_lazy_closes, g_open_failed;
+/* Reads that wait while the process is short of memory
+   (o2n_romfs_io_set_low_memory): the floor, the reads that waited, how
+   long, how many saw memory come back, and the least free seen. */
+#define LOW_READ_MIN (128u << 10)
+#define LOW_STEP_NS 10000000ull
+#define LOW_WAIT_NS 500000000ull
+static uint32_t g_low_mib;
+static uint64_t g_low_reads, g_low_ns, g_low_back, g_low_least = UINT64_MAX;
 
 /* Recent reads, a ring indexed by a running count; seq is the count + 1 of
    the read an entry holds, written last, so a reader can skip an entry
@@ -128,6 +136,91 @@ void o2n_romfs_io_log_recent(uint64_t lo, uint64_t hi, uint32_t max, uint32_t la
             log_one_recent("latest", ago, &r);
         }
     }
+}
+
+typedef struct {
+    char line[O2N_LOG_LONG_MAX - 64];
+    size_t len;
+    uint32_t lines;
+    int64_t named;
+} OrderOut;
+
+static void order_flush(OrderOut *o)
+{
+    if (o->len) {
+        O2N_INFO_LONG("romfs order %u:%s", ++o->lines, o->line);
+        o->len = 0;
+        o->line[0] = 0;
+        o->named = -1;
+    }
+}
+
+static void order_put(OrderOut *o, const O2nRomfsImage *img, int64_t file, uint64_t from,
+                      uint64_t to)
+{
+    if (file < 0) {
+        return;
+    }
+    char item[160];
+    for (int pass = 0; pass < 2; pass++) {
+        int n = file == o->named
+                    ? o2n_snprintf(item, sizeof(item), " +%lx %lx;", (unsigned long)from,
+                                   (unsigned long)(to - from))
+                    : o2n_snprintf(item, sizeof(item), " %s: +%lx %lx;",
+                                   name_of(&g_base, img->files[file].entry),
+                                   (unsigned long)from, (unsigned long)(to - from));
+        if (n > 0 && o->len + (size_t)n < sizeof(o->line)) {
+            o2n_memcpy(o->line + o->len, item, (size_t)n + 1);
+            o->len += (size_t)n;
+            o->named = file;
+            return;
+        }
+        order_flush(o);
+    }
+}
+
+void o2n_romfs_io_log_order(void)
+{
+    const O2nRomfsImage *img = __atomic_load_n(&g_base.img, __ATOMIC_ACQUIRE);
+    uint32_t next = __atomic_load_n(&g_recent_next, __ATOMIC_ACQUIRE);
+    if (!img || !next) {
+        return;
+    }
+    uint32_t have = next < O2N_ROMFS_RECENT ? next : O2N_ROMFS_RECENT;
+    static OrderOut o;
+    o.len = 0;
+    o.line[0] = 0;
+    o.lines = 0;
+    o.named = -1;
+    int64_t file = -1;
+    uint64_t from = 0, to = 0;
+    uint32_t reads = 0, runs = 0;
+    for (uint32_t n = next - have; n != next; n++) {
+        Recent r = g_recent[n % O2N_ROMFS_RECENT];
+        if (r.seq != n + 1 || (r.off >> RECENT_IMAGE_SHIFT) != 0) {
+            continue;
+        }
+        O2nRomfsSpan sp;
+        if (!o2n_romfs_span(img, r.off, r.size ? r.size : 1, &sp) ||
+            sp.kind != O2N_ROMFS_SPAN_FILE) {
+            continue;
+        }
+        reads++;
+        if ((int64_t)sp.file == file && sp.file_off == to) {
+            to += sp.len;
+            continue;
+        }
+        order_put(&o, img, file, from, to);
+        runs++;
+        file = sp.file;
+        from = sp.file_off;
+        to = sp.file_off + sp.len;
+    }
+    order_put(&o, img, file, from, to);
+    O2N_INFO("romfs: the last %u reads in the order they came: %u of them in the base game's "
+             "files, in %u runs of consecutive bytes (file: +offset length, hex), %s",
+             have, reads, runs, runs ? "below" : "none");
+    order_flush(&o);
 }
 
 void o2n_romfs_io_stats(uint64_t *reads, uint64_t *bytes)
@@ -656,8 +749,70 @@ uint32_t o2n_romfs_io_read_entry(const O2nRomfsServe *s, uint32_t entry, uint64_
     return own_read(s, entry, off, addr, size);
 }
 
+void o2n_romfs_io_set_low_memory(uint32_t mib)
+{
+    __atomic_store_n(&g_low_mib, mib, __ATOMIC_RELEASE);
+}
+
+static uint64_t free_mib(void)
+{
+    uint64_t total = 0, used = 0;
+    if (svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0) != 0 ||
+        svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0) != 0) {
+        return UINT64_MAX;
+    }
+    return (total > used ? total - used : 0) >> 20;
+}
+
+static void low_wait(uint32_t floor)
+{
+    uint64_t f = free_mib();
+    if (f >= floor) {
+        return;
+    }
+    uint64_t least = __atomic_load_n(&g_low_least, __ATOMIC_RELAXED);
+    while (f < least && !__atomic_compare_exchange_n(&g_low_least, &least, f, true,
+                                                     __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+    }
+    uint64_t waited = 0;
+    while (f < floor && waited < LOW_WAIT_NS) {
+        svcSleepThread((s64)LOW_STEP_NS);
+        waited += LOW_STEP_NS;
+        f = free_mib();
+    }
+    __atomic_add_fetch(&g_low_reads, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_low_ns, waited, __ATOMIC_RELAXED);
+    if (f >= floor) {
+        __atomic_add_fetch(&g_low_back, 1, __ATOMIC_RELAXED);
+    }
+}
+
+void o2n_romfs_io_low_memory_status(void)
+{
+    uint32_t floor = __atomic_load_n(&g_low_mib, __ATOMIC_ACQUIRE);
+    uint64_t n = __atomic_load_n(&g_low_reads, __ATOMIC_RELAXED);
+    static uint64_t last;
+    if (!floor || n == last) {
+        return;
+    }
+    last = n;
+    uint64_t least = __atomic_load_n(&g_low_least, __ATOMIC_RELAXED);
+    O2N_INFO("romfs: %lu reads waited under %u MiB free for the game to free memory, %lu ms in "
+             "all; memory came back for %lu of them, the rest went on after %u ms; least free "
+             "seen %lu MiB (read_low_memory_mib)",
+             (unsigned long)n, floor,
+             (unsigned long)(__atomic_load_n(&g_low_ns, __ATOMIC_RELAXED) / 1000000u),
+             (unsigned long)__atomic_load_n(&g_low_back, __ATOMIC_RELAXED),
+             (unsigned)(LOW_WAIT_NS / 1000000u),
+             (unsigned long)(least == UINT64_MAX ? 0 : least));
+}
+
 uint32_t o2n_romfs_io_read(void *ctx, uint64_t off, uint64_t addr, uint64_t size)
 {
+    uint32_t floor = __atomic_load_n(&g_low_mib, __ATOMIC_RELAXED);
+    if (floor && size >= LOW_READ_MIN) {
+        low_wait(floor);
+    }
     O2nRomfsServe *s = (O2nRomfsServe *)ctx;
     const O2nRomfsImage *img = s ? __atomic_load_n(&s->img, __ATOMIC_ACQUIRE) : NULL;
     if (!img) {

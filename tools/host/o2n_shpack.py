@@ -87,6 +87,8 @@ DK_STAGE = {"vs": 0, "hs": 1, "ds": 2, "gs": 3, "ps": 4, "cs": 5}
 MAX_TEX, MAX_IMG, MAX_BUF = 32, 8, 16
 TEX_FROM_IMAGE = 0x80  # include/o2n/nvn_pack.h O2N_PACK_TEX_FROM_IMAGE
 PACK_GS_PASSTHROUGH = 0x01  # O2N_PACK_GS_PASSTHROUGH (entry flags)
+PACK_ATTR_REMAP = 0x02  # O2N_PACK_ATTR_REMAP: pairs {attribute, location}, count in byte 7
+ATTR_REMAP_FROM, ATTR_REMAP_TO = 32, 16  # attributes 16..31 read at locations 0..15
 # src/runtime/nvn_dk.c: the first queue's scratch per warp is the largest
 # graphics need in the pack (O2nPackHeader.gfx_scratch, include/o2n/nvn_pack.h),
 # aligned, at least the other queues' and at most QUEUE_SCRATCH_CEIL; a compute
@@ -221,6 +223,27 @@ def scratch_of(dksh):
     return struct.unpack_from("<I", dksh, po + 20)[0] if po + 24 <= len(dksh) else 0
 
 
+def attr_remap(meta):
+    """The vertex shader's [(attribute, location)] (o2n_shbuild.py
+    remap_attrs); ValueError for pairs the runtime cannot bind."""
+    pairs = [tuple(p) for p in meta.get("attr_remap", [])]
+    froms, tos = [a for a, _ in pairs], [b for _, b in pairs]
+    if pairs and (meta["stage"] != "vs" or len(set(froms)) != len(froms) or
+                  len(set(tos)) != len(tos) or
+                  any(not ATTR_REMAP_TO <= a < ATTR_REMAP_FROM for a in froms) or
+                  any(not 0 <= b < ATTR_REMAP_TO for b in tos)):
+        raise ValueError("bad attr_remap %r" % (meta.get("attr_remap"),))
+    return pairs
+
+
+def entry_head(blob):
+    """The length of a pack entry before its DKSH module."""
+    ncb, ntx, nim, nsb, flags, nc2, nremap = struct.unpack_from("<7B", blob, 1)
+    n = 8 + 2 * (ncb + ntx + nim + nsb) + 6 * nc2
+    n += 2 * nremap if flags & PACK_ATTR_REMAP else 0
+    return (n + 7) & ~7
+
+
 def entry(meta, dksh):
     """(pack entry, bindless textures/images skipped, other bindings dropped)."""
     st = DK_STAGE[meta["stage"]]
@@ -278,10 +301,13 @@ def entry(meta, dksh):
         im.append((t["binding"], s))
     dropped += max(0, len(c2) - C2_MAX)
     c2 = c2[:C2_MAX]
+    remap = attr_remap(meta)
     flags = PACK_GS_PASSTHROUGH if meta.get("gs_passthrough") else 0
-    hdr = struct.pack("<7Bx", st, len(cb), len(tx), len(im), len(sb), flags, len(c2))
+    flags |= PACK_ATTR_REMAP if remap else 0
+    hdr = struct.pack("<8B", st, len(cb), len(tx), len(im), len(sb), flags, len(c2), len(remap))
     pairs = b"".join(struct.pack("<2B", b, s) for b, s in cb + tx + im + sb)
     body = hdr + pairs + b"".join(struct.pack("<2B2H", *r) for r in c2)
+    body += b"".join(struct.pack("<2B", a, b) for a, b in remap)
     body += b"\0" * (-len(body) % 8)
     return body + dksh, skipped, dropped
 
@@ -530,9 +556,7 @@ def entries_with_constants(path):
             for key, off, size in index:
                 f.seek(off)
                 b = f.read(min(size, 1024))
-                ncb, ntx, nim, nsb, _flags, nc2 = struct.unpack_from("<6B", b, 1)
-                at = (8 + 2 * (ncb + ntx + nim + nsb) + 6 * nc2 + 7) & ~7
-                has = module_has_constants(b[at:])
+                has = module_has_constants(b[entry_head(b):])
                 if has is None:
                     f.seek(off)
                     has = module_has_constants(entry_dksh(f.read(size))) or False
@@ -564,8 +588,7 @@ def remove_fix(out, why):
 
 def entry_dksh(blob):
     """The DKSH module inside a pack entry."""
-    ncb, ntx, nim, nsb, _flags, nc2 = struct.unpack_from("<6B", blob, 1)
-    return blob[(8 + 2 * (ncb + ntx + nim + nsb) + 6 * nc2 + 7) & ~7:]
+    return blob[entry_head(blob):]
 
 
 def main():
@@ -624,7 +647,10 @@ def main():
             b = kept[k]
             dk, stages[k] = entry_dksh(b), stage_name.get(b[0], "?")
         else:
-            b, s, d = entry(*chosen[k])
+            try:
+                b, s, d = entry(*chosen[k])
+            except ValueError as e:
+                sys.exit("shader %s: %s" % (k, e))
             skipped += s
             dropped += d
             dk, stages[k] = chosen[k][1], chosen[k][0]["stage"]

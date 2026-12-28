@@ -1225,6 +1225,7 @@ static void supervise(Handle game_thread)
             }
             o2n_commit_log_status(false);
             o2n_gate_phys_status(false);
+            o2n_romfs_io_low_memory_status();
             o2n_reclaim_log_status(false);
             o2n_zram_log_status(false);
             o2n_nvn_mem_status(false);
@@ -1296,6 +1297,8 @@ static void supervise(Handle game_thread)
     }
     o2n_commit_log_status(true);
     o2n_gate_phys_status(true);
+    o2n_romfs_io_low_memory_status();
+    o2n_romfs_io_log_order();
     o2n_stall_final();
     o2n_reclaim_log_status(true);
     o2n_zram_log_status(true);
@@ -2696,6 +2699,12 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     if (gi->memory_wait_wake) {
         O2N_INFO("memory: a thread waiting for memory after a failed map is woken when memory "
                  "is given back and wakes the supervisor for its pass (memory_wait_wake)");
+    }
+    o2n_romfs_io_set_low_memory(gi->read_low_memory_mib);
+    if (gi->read_low_memory_mib) {
+        O2N_INFO("romfs: under %u MiB free a read of the game's files of 128 KiB or more waits "
+                 "up to 500 ms for the game to free memory (read_low_memory_mib)",
+                 gi->read_low_memory_mib);
     }
     o2n_reclaim_set_urgent_below(gi->reclaim_urgent_below_mib);
     if (gi->reclaim_urgent_below_mib) {

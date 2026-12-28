@@ -134,6 +134,7 @@ _Static_assert(SMALL_QUEUE_CMDMEM % DK_MEMBLOCK_ALIGNMENT == 0, "cmdmem align");
 /* The smaller big-scratch queue's limit: enough for most compute modules. */
 #define BIG_SCRATCH_MID (0x10000u)
 _Static_assert(QUEUE_SCRATCH_DEFAULT % DK_PER_WARP_SCRATCH_MEM_ALIGNMENT == 0, "scratch align");
+_Static_assert(NVN_SH_MAX_REMAP == O2N_PACK_ATTR_REMAP_MAX, "attribute remap pairs");
 _Static_assert(QUEUE_SCRATCH_CEIL % DK_PER_WARP_SCRATCH_MEM_ALIGNMENT == 0, "scratch align");
 /* The first queue's scratch per warp: set by pack_open, before any queue
    is made (make_device opens the pack), and fixed from then on. */
@@ -2081,12 +2082,14 @@ static NvnShader *load_shader(uint64_t key)
     }
     const O2nPackEntry *pe = (const O2nPackEntry *)buf;
     uint32_t nb = (uint32_t)pe->ncbuf + pe->ntex + pe->nimg + pe->nsbuf;
+    uint32_t nremap = (pe->flags & O2N_PACK_ATTR_REMAP) ? pe->nremap : 0;
     uint32_t hdr = (uint32_t)((sizeof(O2nPackEntry) + nb * 2 + pe->nc2tex * sizeof(O2nPackC2Tex) +
-                               7) &
+                               nremap * 2 + 7) &
                               ~7u);
     const O2nDkshHeader *dh = (const O2nDkshHeader *)(buf + hdr);
     if (e->size < hdr + sizeof(O2nDkshHeader) || pe->ncbuf > 16 || pe->ntex > NVN_SH_MAX_BIND ||
         pe->nc2tex > NVN_SH_MAX_BIND || pe->nimg > 8 || pe->nsbuf > 16 ||
+        nremap > NVN_SH_MAX_REMAP || (nremap && pe->dk_stage != DkStage_Vertex) ||
         dh->magic != O2N_DKSH_MAGIC ||
         dh->program_count != 1 || (uint64_t)dh->control_size + dh->code_size > e->size - hdr) {
         O2N_ERR("NVN: shader %016lx: bad pack entry", (unsigned long)key);
@@ -2190,6 +2193,18 @@ static NvnShader *load_shader(uint64_t key)
         O2nPackC2Tex r;
         memcpy(&r, b, sizeof(r));
         s->c2tex[i] = (NvnC2Tex){r.binding, r.kind, r.tex, r.samp};
+    }
+    for (uint32_t i = 0; i < nremap; i++, b += 2) {
+        if (b[0] >= DK_MAX_VERTEX_ATTRIBS || b[1] >= NVN_SH_MAX_REMAP) {
+            O2N_ERR("NVN: shader %016lx: attribute %u at location %u in its pack entry: "
+                    "the remap is left out",
+                    (unsigned long)key, b[0], b[1]);
+            s->nremap = 0;
+            break;
+        }
+        s->remap[s->nremap][0] = b[0];
+        s->remap[s->nremap][1] = b[1];
+        s->nremap++;
     }
     if (s->nsbuf && g_sbuf_nfix) {
         sbuf_fix_apply(s);
@@ -5735,6 +5750,65 @@ static void census_all_log(void)
              (unsigned long)(a.buf_bytes >> 20), (unsigned long)(a.buf_freed_bytes >> 20));
 }
 
+/* What a kind of texture is likely for, from its shape and format, for
+   the summary of the largest kinds: TEX_CLASS_PLAIN is a 2D texture of one
+   level the game uploads (its user interface and the like), COMPRESSIBLE
+   one it renders to. */
+enum {
+    TEX_CLASS_PLAIN,
+    TEX_CLASS_COMPRESSIBLE,
+    TEX_CLASS_DEPTH,
+    TEX_CLASS_MIPPED,
+    TEX_CLASS_BLOCK,
+    TEX_CLASS_OTHER,
+    TEX_CLASSES
+};
+
+static uint32_t tex_class(const TopKind *k)
+{
+    const O2nNvnFormat *f = o2n_nvn_format(k->format);
+    if (f && (f->flags & O2N_FMT_DEPTH)) {
+        return TEX_CLASS_DEPTH;
+    }
+    if (k->target != NVN_TARGET_2D) {
+        return TEX_CLASS_OTHER;
+    }
+    if (f && f->image >= DkImageFormat_RGB_BC1 && f->image <= DkImageFormat_RGBA_ASTC_12x12_sRGB) {
+        return TEX_CLASS_BLOCK;
+    }
+    if (k->levels > 1) {
+        return TEX_CLASS_MIPPED;
+    }
+    return (k->flags & NVN_TEX_COMPRESSIBLE) ? TEX_CLASS_COMPRESSIBLE : TEX_CLASS_PLAIN;
+}
+
+static void top_class_log(const TopKind *s, const uint64_t *live, const uint32_t *nlive,
+                          uint32_t n)
+{
+    uint64_t bytes[TEX_CLASSES] = {0};
+    uint32_t count[TEX_CLASSES] = {0}, kinds[TEX_CLASSES] = {0};
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t c = tex_class(&s[i]);
+        bytes[c] += live[i];
+        count[c] += nlive[i];
+        kinds[c] += nlive[i] != 0;
+    }
+    O2N_INFO("memory: textures of the %u largest kinds by what they are, live: 2D of one level "
+             "the game fills (user interface and the like) %lu MiB in %u (%u kinds); 2D of one "
+             "level it renders to (compressible) %lu MiB in %u (%u); depth %lu MiB in %u (%u); "
+             "2D mipped %lu MiB in %u (%u); block-compressed 2D %lu MiB in %u (%u); 3D, arrays, "
+             "cubes and multisample %lu MiB in %u (%u)",
+             n, (unsigned long)(bytes[TEX_CLASS_PLAIN] >> 20), count[TEX_CLASS_PLAIN],
+             kinds[TEX_CLASS_PLAIN], (unsigned long)(bytes[TEX_CLASS_COMPRESSIBLE] >> 20),
+             count[TEX_CLASS_COMPRESSIBLE], kinds[TEX_CLASS_COMPRESSIBLE],
+             (unsigned long)(bytes[TEX_CLASS_DEPTH] >> 20), count[TEX_CLASS_DEPTH],
+             kinds[TEX_CLASS_DEPTH], (unsigned long)(bytes[TEX_CLASS_MIPPED] >> 20),
+             count[TEX_CLASS_MIPPED], kinds[TEX_CLASS_MIPPED],
+             (unsigned long)(bytes[TEX_CLASS_BLOCK] >> 20), count[TEX_CLASS_BLOCK],
+             kinds[TEX_CLASS_BLOCK], (unsigned long)(bytes[TEX_CLASS_OTHER] >> 20),
+             count[TEX_CLASS_OTHER], kinds[TEX_CLASS_OTHER]);
+}
+
 static void top_log(void)
 {
     gb_status();
@@ -5757,6 +5831,7 @@ static void top_log(void)
         nlive[i] = s[i].count > fc ? s[i].count - fc : 0;
         live[i] = s[i].bytes > fb ? s[i].bytes - fb : 0;
     }
+    top_class_log(s, live, nlive, n);
     /* Largest live storage first: what the textures hold now. */
     for (uint32_t i = 0; i < n && i < TOP_SHOWN; i++) {
         uint32_t m = i;
@@ -7387,7 +7462,7 @@ static bool g_bind_cache;
    frame pacing summary. */
 static uint64_t g_bc_calls, g_bc_skipped;
 /* Vertex attribute and stream states sent, and left out as repeats. */
-static uint64_t g_vs_sent, g_vs_repeats;
+static uint64_t g_vs_sent, g_vs_repeats, g_vremap_sent;
 
 void o2n_nvn_set_bind_cache(uint32_t mode)
 {
@@ -10092,6 +10167,31 @@ static uint32_t nvn_stage_mask_to_dk(uint32_t m)
     return d;
 }
 
+static void vattrib_bind(NvnReplayState *rs, DkCmdBuf cb, const uint32_t *words, uint32_t n);
+
+/* The bound vertex shader's attribute remap is vs's (NULL: none): when it
+   changes, the game's attribute state is sent again with it. */
+static void vremap_set(NvnQueueHost *q, const NvnShader *vs)
+{
+    NvnReplayState *rs = &q->rs;
+    uint32_t n = vs ? vs->nremap : 0;
+    if (n == rs->nvremap && (!n || !memcmp(rs->vremap, vs->remap, n * 2))) {
+        return;
+    }
+    if (n) {
+        memcpy(rs->vremap, vs->remap, n * 2);
+        ONCE("NVN: vertex shader %016lx reads the game's attribute %u at location %u (the "
+             "shader compiler takes locations 0..15): the attribute state is bound so while "
+             "such a shader is bound",
+             (unsigned long)vs->key, vs->remap[0][0], vs->remap[0][1]);
+    }
+    rs->nvremap = (uint8_t)n;
+    if (rs->nvattr_game) {
+        rs->vattr_nsent = NVN_VSTATE_NONE;
+        vattrib_bind(rs, q->cb, rs->vattr_game, rs->nvattr_game);
+    }
+}
+
 static void bind_program(NvnQueueHost *q, const RecProgram *r)
 {
     NvnReplayState *rs = &q->rs;
@@ -10126,11 +10226,15 @@ static void bind_program(NvnQueueHost *q, const RecProgram *r)
         if (mask & DkStageFlag_Geometry) {
             rs->gs_off = 0;
         }
+        if (mask & DkStageFlag_Vertex) {
+            vremap_set(q, NULL);
+        }
         return;
     }
     if (!p || !prog_load(p)) {
         return;
     }
+    const NvnShader *vs = NULL;
     /* deko3d binds a mask with the compute bit as one compute shader and
        nothing else, so graphics and compute go in separate calls: a game
        may bind its graphics programs with every stage bit (0xff), and its
@@ -10153,6 +10257,7 @@ static void bind_program(NvnQueueHost *q, const RecProgram *r)
                 csh = &p->sh[i]->shader;
             } else {
                 sh[n++] = &p->sh[i]->shader;
+                vs = p->sh[i]->dk_stage == DkStage_Vertex ? p->sh[i] : vs;
             }
         }
     }
@@ -10160,6 +10265,9 @@ static void bind_program(NvnQueueHost *q, const RecProgram *r)
        turn the graphics stages off, which the game did not ask for. */
     if ((mask & DkStageFlag_GraphicsMask) && (n || !csh)) {
         dkCmdBufBindShaders(q->cb, mask & DkStageFlag_GraphicsMask, sh, n);
+        if (mask & DkStageFlag_Vertex) {
+            vremap_set(q, vs);
+        }
     }
     if (csh) {
         dkCmdBufBindShaders(q->cb, DkStageFlag_Compute, &csh, 1);
@@ -15080,6 +15188,10 @@ static void vattrib_bind(NvnReplayState *rs, DkCmdBuf cb, const uint32_t *words,
         g_vs_repeats++;
         return;
     }
+    if (words != rs->vattr_game) {
+        memcpy(rs->vattr_game, words, n * sizeof(w[0]));
+        rs->nvattr_game = (uint8_t)n;
+    }
     memcpy(rs->vattr_sent, words, n * sizeof(w[0]));
     rs->vattr_nsent = (uint8_t)n;
     g_vs_sent++;
@@ -15093,6 +15205,16 @@ static void vattrib_bind(NvnReplayState *rs, DkCmdBuf cb, const uint32_t *words,
              "bound as a constant float, as deko3d binds unused attributes",
              words[0]);
     }
+    /* The vertex shader reads these game attributes at other locations
+       (o2n/nvn_pack.h O2N_PACK_ATTR_REMAP); one the game left unset there
+       reads the unused attribute's constant. */
+    for (uint32_t k = 0; k < rs->nvremap; k++) {
+        uint32_t from = rs->vremap[k][0], to = rs->vremap[k][1];
+        if (to < n) {
+            w[to] = from < n ? w[from] : o2n_nvn_vattrib_fix(0);
+        }
+    }
+    g_vremap_sent += rs->nvremap != 0;
     dkCmdBufBindVtxAttribState(cb, (const DkVtxAttribState *)w, n);
     memcpy(rs->vattr, w, n * sizeof(w[0]));
     rs->nvattr = n;
@@ -19853,8 +19975,8 @@ static void fp_pass_log(uint64_t n)
              : g_bind_cache_mode == O2N_BIND_CACHE_ALTERNATE ? "alternate"
                                                              : "off");
     O2N_INFO("frame pacing: vertex attribute and stream states sent %lu.%lu a frame, %lu.%lu a "
-             "frame left out as repeats",
-             X10(g_vs_sent * 10 / n), X10(g_vs_repeats * 10 / n));
+             "frame left out as repeats, %lu.%lu a frame with a vertex shader's attribute remap",
+             X10(g_vs_sent * 10 / n), X10(g_vs_repeats * 10 / n), X10(g_vremap_sent * 10 / n));
     if (g_gsf_n) {
         char kept[320];
         size_t at = 0;
@@ -21186,7 +21308,7 @@ static void fp_window_log(void)
     memset(g_co_open, 0, sizeof(g_co_open));
     g_co_waited = g_co_cs = 0;
     g_bc_calls = g_bc_skipped = 0;
-    g_vs_sent = g_vs_repeats = 0;
+    g_vs_sent = g_vs_repeats = g_vremap_sent = 0;
     if (g_bind_cache_mode == O2N_BIND_CACHE_ALTERNATE && ALT_FLIP()) {
         /* The bindings sent while it was off are not in the cache. */
         g_bind_cache = !g_bind_cache;
