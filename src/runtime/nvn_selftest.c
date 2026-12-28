@@ -1748,6 +1748,164 @@ out:
     return ok;
 }
 
+#define LATE_W 256u
+
+static void late_fill(uint8_t *f, uint32_t n, uint32_t seed)
+{
+    uint32_t x = seed;
+    for (uint32_t i = 0; i < n; i += 4) {
+        uint32_t w = remake_word(&x);
+        memcpy(f + i, &w, 4);
+    }
+    armDCacheFlush(f, n);
+}
+
+static void late_want(uint8_t *want, const uint8_t *src, uint32_t n)
+{
+    memcpy(want, src, n);
+    for (uint32_t i = 0; i + 128 <= n; i += 128) {
+        uint8_t c[32];
+        memcpy(c, want + i + 32, 32);
+        memcpy(want + i + 32, want + i + 64, 32);
+        memcpy(want + i + 64, c, 32);
+    }
+}
+
+static bool late_converted(const uint8_t *f, const uint8_t *want, uint32_t n, uint32_t *got)
+{
+    for (uint32_t t = 0; t < 256; t++) {
+        (void)o2n_nvn_raw_sweep();
+        if (!memcmp(f, want, n)) {
+            for (uint32_t k = 0; k < 8; k++) {
+                (void)o2n_nvn_raw_sweep();
+            }
+            if (memcmp(f, want, n)) {
+                *got = 0xBAC0u;
+                return false;
+            }
+            return true;
+        }
+        svcSleepThread(1000000);
+    }
+    uint32_t i = 0;
+    while (i < n && f[i] == want[i]) {
+        i++;
+    }
+    *got = i;
+    return false;
+}
+
+static bool rawlate_test(void *dev, const char **step, uint32_t *got)
+{
+    FN(nvnMemoryPoolBuilderSetDefaults, void, void *);
+    FN(nvnMemoryPoolBuilderSetDevice, void, void *, void *);
+    FN(nvnMemoryPoolBuilderSetFlags, void, void *, int);
+    FN(nvnMemoryPoolBuilderSetStorage, void, void *, void *, size_t);
+    FN(nvnMemoryPoolInitialize, bool, void *, const void *);
+    FN(nvnMemoryPoolFinalize, void, void *);
+    FN(nvnTextureBuilderSetDefaults, void, void *);
+    FN(nvnTextureBuilderSetDevice, void, void *, void *);
+    FN(nvnTextureBuilderSetFormat, void, void *, int);
+    FN(nvnTextureBuilderSetSize2D, void, void *, int, int);
+    FN(nvnTextureBuilderSetLevels, void, void *, int);
+    FN(nvnTextureBuilderSetStorage, void, void *, const void *, int64_t);
+    FN(nvnTextureBuilderGetStorageSize, size_t, const void *);
+    FN(nvnTextureInitialize, bool, void *, const void *);
+    FN(nvnTextureFinalize, void, void *);
+
+    static Blob pa, pb, ta, tb, tbb, tc;
+    bool ok = false, have_a = false, have_ta = false, have_tc = false;
+    uint8_t *m = memalign(CUT_POOL, CUT_POOL);
+    uint8_t *want = malloc(CUT_POOL / 2);
+    uint32_t keep = o2n_nvn_texture_size();
+    *got = 0;
+    *step = "memory";
+    if (!m || !want) {
+        goto out;
+    }
+    memset(m, 0, CUT_POOL);
+    armDCacheFlush(m, CUT_POOL);
+    o2n_nvn_set_texture_size(0);
+    nvnMemoryPoolBuilderSetDefaults(&pb);
+    nvnMemoryPoolBuilderSetDevice(&pb, dev);
+    nvnMemoryPoolBuilderSetFlags(&pb, NVN_POOL_CPU_CACHED | NVN_POOL_GPU_CACHED);
+    nvnMemoryPoolBuilderSetStorage(&pb, m, CUT_POOL);
+    *step = "pool";
+    if (!(have_a = nvnMemoryPoolInitialize(&pa, &pb))) {
+        goto out;
+    }
+    nvnTextureBuilderSetDefaults(&tb);
+    nvnTextureBuilderSetDevice(&tb, dev);
+    nvnTextureBuilderSetFormat(&tb, 0x42);
+    nvnTextureBuilderSetSize2D(&tb, (int)LATE_W, (int)LATE_W);
+    nvnTextureBuilderSetLevels(&tb, 1);
+    nvnTextureBuilderSetStorage(&tb, &pa, 0);
+    uint32_t n = (uint32_t)nvnTextureBuilderGetStorageSize(&tb);
+    *step = "a 256x256 texture over empty storage";
+    if (n < 4 * 4096 || n > CUT_POOL / 2 || (n & 127)) {
+        *got = n;
+        goto out;
+    }
+    if (!(have_ta = nvnTextureInitialize(&ta, &tb))) {
+        goto out;
+    }
+    *step = "its data written after init with no flush";
+    late_fill(m, n, 0x2545F491u);
+    late_want(want, m, n);
+    if (!late_converted(m, want, n, got)) {
+        goto out;
+    }
+    *step = "its data written again";
+    late_fill(m, n, 0x2545F491u);
+    if (!late_converted(m, want, n, got)) {
+        goto out;
+    }
+    *step = "other data written over part of it";
+    late_fill(m + 4096, 8192, 0x1F123BB5u);
+    late_want(want + 4096, m + 4096, 8192);
+    if (!late_converted(m, want, n, got)) {
+        goto out;
+    }
+    *step = "a texture with data at init, then other data written";
+    nvnTextureBuilderSetDefaults(&tbb);
+    nvnTextureBuilderSetDevice(&tbb, dev);
+    nvnTextureBuilderSetFormat(&tbb, 0x42);
+    nvnTextureBuilderSetSize2D(&tbb, REMAKE_W, REMAKE_W);
+    nvnTextureBuilderSetLevels(&tbb, 1);
+    nvnTextureBuilderSetStorage(&tbb, &pa, CUT_POOL / 2);
+    uint8_t *f = m + CUT_POOL / 2;
+    late_fill(f, REMAKE_BYTES, 0x6C078965u);
+    late_want(want, f, REMAKE_BYTES);
+    if (!(have_tc = nvnTextureInitialize(&tc, &tbb))) {
+        goto out;
+    }
+    if (memcmp(f, want, REMAKE_BYTES)) {
+        *got = 0xC0u;
+        goto out;
+    }
+    late_fill(f, REMAKE_BYTES, 0x0BADF00Du);
+    late_want(want, f, REMAKE_BYTES);
+    if (!late_converted(f, want, REMAKE_BYTES, got)) {
+        goto out;
+    }
+    *step = "done";
+    ok = true;
+out:
+    o2n_nvn_set_texture_size(keep);
+    if (have_tc) {
+        nvnTextureFinalize(&tc);
+    }
+    if (have_ta) {
+        nvnTextureFinalize(&ta);
+    }
+    if (have_a) {
+        nvnMemoryPoolFinalize(&pa);
+    }
+    free(want);
+    free(m);
+    return ok;
+}
+
 /* rawinit_test's flat texture data, as the game would write it: fill
    everywhere but the chunks at +32 (wa) and +64 (wb) of the 128-byte unit at
    byte unit. */
@@ -3126,6 +3284,20 @@ static bool run(uint32_t *pixel)
         /* After both runs: each sets the verdict to 0 when it ends. */
         __atomic_store_n(&g_nvn_cut_cpu_test, ccpu ? 1 : 2, __ATOMIC_RELEASE);
         __atomic_store_n(&g_nvn_cut_test, cok ? 1 : 2, __ATOMIC_RELEASE);
+    }
+    {
+        const char *lstep = "start";
+        uint32_t lgot = 0;
+        if (rawlate_test(&dev, &lstep, &lgot)) {
+            O2N_INFO("NVN self-test: Switch 2 tiled data written into a CPU-visible texture after "
+                     "init with no flush is converted at a submit (written again, in part, and "
+                     "over data converted at init)");
+        } else {
+            __atomic_store_n(&g_nvn_raw_sweep, 0, __ATOMIC_RELEASE);
+            O2N_ERR("NVN self-test: Switch 2 tiled data written after init FAILED at \"%s\" "
+                    "(0x%08x); such data stays in the Switch 2's order for this run",
+                    lstep, lgot);
+        }
     }
     if (o2n_nvn_texture_half()) {
         const char *hstep = "start", *hcstep = "not run";

@@ -109,6 +109,29 @@ class ContainerTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "not an IoStore"):
             o2n_iostore.Container(utoc)
 
+    def test_maps_index_paths_to_chunks(self):
+        chunks = [
+            (chunk_id(1, 1), pattern(10, 1)),
+            (chunk_id(2, 2), pattern(10, 2)),
+            (chunk_id(3, 1), pattern(10, 3)),
+        ]
+        files = [
+            ("Game/Content/A.uasset", 0),
+            ("Game/Content/Maps/B.umap", 2),
+            ("Game/C.ubulk", 1),
+        ]
+        for signed in (False, True):
+            with self.subTest(signed=signed):
+                utoc = write_container(self.base, chunks, files=files, signed=signed)
+                with o2n_iostore.Container(utoc) as c:
+                    self.assertEqual(c.paths, dict(files))
+                    self.assertEqual(c.ids_at, 144)
+
+    def test_table_without_an_index_has_no_paths(self):
+        utoc = write_container(self.base, [(chunk_id(1, 1), pattern(10, 1))])
+        with o2n_iostore.Container(utoc) as c:
+            self.assertEqual(c.paths, {})
+
     def test_index_of(self):
         ids = [chunk_id(n, 9) for n in (7, 8, 9)]
         utoc = write_container(self.base, [(i, b"z") for i in ids])

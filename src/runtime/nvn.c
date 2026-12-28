@@ -1497,6 +1497,12 @@ typedef struct {
     bool at_init;
     bool again; /* raw_init found it converted before and left it */
     uint64_t base; /* where the storage starts (off without the levels left out) */
+    uint8_t *mem;
+    uint32_t serial;
+    uint32_t fp0, npages, page, waiting;
+    uint64_t seen;
+    uint8_t hot;
+    bool moved;
 } RawTex;
 
 /* Storage converted whole, at init (raw_init) or by the game's flushes
@@ -1521,6 +1527,19 @@ static uint64_t g_raw_init_done, g_raw_init_bytes, g_raw_init_again, g_raw_init_
 static RawTex g_raw[RAW_MAX];
 static uint32_t g_raw_n;
 static O2nSpin g_raw_lock = O2N_SPIN_INIT;
+
+#define RAW_PAGE 4096u
+#define RAW_FP_MAX (256u << 10)
+#define RAW_SWEEP_LOOKS 32u
+#define RAW_SWEEP_PAGES 512u
+#define RAW_SWEEP_COLD 128u
+#define RAW_SWEEP_BYTES (1u << 20)
+static uint32_t g_raw_fp[RAW_FP_MAX];
+static uint16_t g_raw_fp_new[RAW_FP_MAX];
+static uint32_t g_raw_fp_used, g_raw_cursor, g_raw_cold, g_raw_cold_page, g_raw_hot;
+static uint64_t g_raw_late, g_raw_late_bytes, g_raw_late_logged, g_raw_unwatched,
+    g_raw_overlapped, g_raw_gpu_over, g_raw_sweeps, g_raw_sweep_ticks, g_raw_sweep_max;
+uint8_t g_nvn_raw_sweep = 1;
 /* Candidates by their pool's slot (0: a slot out of range), so that a flush
    of a pool with none walks nothing: a game may hold thousands of
    candidates and flush buffers often. Changed under g_raw_lock; raw_flush
@@ -1726,12 +1745,321 @@ static void raw_init_note(uint64_t cpu, uint64_t size, uint64_t skip, const RawM
 /* Removes candidate i. Lock held. */
 static void raw_remove(uint32_t i)
 {
+    if (g_raw[i].npages && g_raw[i].fp0 + g_raw[i].npages == g_raw_fp_used) {
+        g_raw_fp_used = g_raw[i].fp0;
+    }
     NvnTexHost *h = nvn_tex_host(g_raw[i].slot);
     if (h) {
         __atomic_store_n(&h->raw, 0, __ATOMIC_RELAXED);
     }
     __atomic_fetch_sub(&g_raw_in_pool[raw_pool_ix(g_raw[i].pool_slot)], 1, __ATOMIC_RELAXED);
     g_raw[i] = g_raw[--g_raw_n];
+    if (!g_raw_n) {
+        g_raw_fp_used = 0;
+    }
+}
+
+static void raw_fp_pack(void)
+{
+    uint32_t w = 0;
+    for (uint32_t k = 0; k < g_raw_n; k++) {
+        int best = -1;
+        for (uint32_t i = 0; i < g_raw_n; i++) {
+            if (g_raw[i].npages && g_raw[i].fp0 >= w &&
+                (best < 0 || g_raw[i].fp0 < g_raw[best].fp0)) {
+                best = (int)i;
+            }
+        }
+        if (best < 0) {
+            break;
+        }
+        RawTex *e = &g_raw[best];
+        for (uint32_t j = 0; j < e->npages; j++) {
+            g_raw_fp[w + j] = g_raw_fp[e->fp0 + j];
+            g_raw_fp_new[w + j] = g_raw_fp_new[e->fp0 + j];
+            __asm__ volatile("" ::: "memory");
+        }
+        e->fp0 = w;
+        w += e->npages;
+    }
+    g_raw_fp_used = w;
+}
+
+static uint32_t raw_page_fp(const RawTex *e, uint32_t k)
+{
+    uint64_t at = (uint64_t)k * RAW_PAGE, n = e->end - e->off;
+    uint64_t len = n - at < RAW_PAGE ? n - at : RAW_PAGE;
+    const uint8_t *p = e->mem + e->off + at;
+    if (len < 128 || !page_mapped(p) || !page_mapped(p + len - 1)) {
+        return 0;
+    }
+    uint64_t h = 0xCBF29CE484222325ull;
+    for (uint64_t i = 0; i + 128 <= len; i += 128) {
+        const volatile uint64_t *w = (const volatile uint64_t *)(p + i);
+        h = (h ^ w[4]) * 0x100000001B3ull;
+        h = (h ^ w[8]) * 0x100000001B3ull;
+    }
+    return (uint32_t)(h ^ (h >> 32)) | 1u;
+}
+
+static void raw_unwatch_over(const NvnTex *t)
+{
+    const NvnPool *p = t ? t->pool : NULL;
+    if (!p || p->magic != NVN_POOL_MAGIC || t->off < 0 ||
+        !__atomic_load_n(&g_raw_fp_used, __ATOMIC_RELAXED) ||
+        !__atomic_load_n(&g_raw_in_pool[raw_pool_ix(p->slot)], __ATOMIC_RELAXED)) {
+        return;
+    }
+    uint64_t lo = (uint64_t)t->off, hi = lo + t->storage_size;
+    o2n_spin_lock(&g_raw_lock);
+    for (uint32_t i = 0; i < g_raw_n; i++) {
+        RawTex *e = &g_raw[i];
+        if (e->npages && e->pool_slot == p->slot && e->off < hi && e->end > lo) {
+            if (e->fp0 + e->npages == g_raw_fp_used) {
+                g_raw_fp_used = e->fp0;
+            }
+            e->npages = 0;
+            e->hot = 0;
+            g_raw_gpu_over++;
+        }
+    }
+    o2n_spin_unlock(&g_raw_lock);
+}
+
+static void raw_watch(const NvnTex *t)
+{
+    if (t->flags & (NVN_TEX_IMAGE | NVN_TEX_VIDEO_DECODE)) {
+        return;
+    }
+    o2n_spin_lock(&g_raw_lock);
+    RawTex *e = NULL;
+    for (uint32_t i = 0; i < g_raw_n && !e; i++) {
+        e = g_raw[i].slot == t->slot ? &g_raw[i] : NULL;
+    }
+    for (uint32_t i = 0; e && i < g_raw_n; i++) {
+        const RawTex *o = &g_raw[i];
+        if (o != e && o->npages && o->pool_slot == e->pool_slot && o->off < e->end &&
+            o->end > e->off) {
+            g_raw_overlapped++;
+            e = NULL;
+        }
+    }
+    uint32_t np = e ? (uint32_t)((e->end - e->off + RAW_PAGE - 1) / RAW_PAGE) : 0;
+    if (e && np > RAW_FP_MAX - g_raw_fp_used) {
+        raw_fp_pack();
+    }
+    if (e && np > RAW_FP_MAX - g_raw_fp_used) {
+        g_raw_unwatched++;
+        e = NULL;
+    }
+    if (e) {
+        e->fp0 = g_raw_fp_used;
+        e->npages = np;
+        g_raw_fp_used += np;
+        for (uint32_t k = 0; k < np; k++) {
+            g_raw_fp[e->fp0 + k] = raw_page_fp(e, k);
+            g_raw_fp_new[e->fp0 + k] = 0;
+        }
+        uint64_t sig = 0;
+        e->seen = raw_sig_mapped(e->mem + e->off, e->end - e->off, &sig) ? sig : 0;
+        e->hot = 0;
+        e->page = 0;
+        e->waiting = 0;
+        e->moved = false;
+    }
+    o2n_spin_unlock(&g_raw_lock);
+}
+
+static void raw_pool_gone(uint32_t pool_slot)
+{
+    if (!__atomic_load_n(&g_raw_n, __ATOMIC_RELAXED) ||
+        !__atomic_load_n(&g_raw_in_pool[raw_pool_ix(pool_slot)], __ATOMIC_RELAXED)) {
+        return;
+    }
+    o2n_spin_lock(&g_raw_lock);
+    for (uint32_t i = 0; i < g_raw_n;) {
+        if (g_raw[i].pool_slot == pool_slot) {
+            raw_remove(i);
+        } else {
+            i++;
+        }
+    }
+    o2n_spin_unlock(&g_raw_lock);
+}
+
+static uint16_t raw_fp16(uint32_t fp)
+{
+    return (uint16_t)((fp ^ (fp >> 16)) | 1u);
+}
+
+static bool raw_live(const RawTex *e)
+{
+    const NvnPoolHost *h =
+        e->pool_slot && e->pool_slot <= NVN_MAX_POOLS ? &g_nvn.pools[e->pool_slot - 1] : NULL;
+    return h && __atomic_load_n(&h->used, __ATOMIC_ACQUIRE) && h->serial == e->serial;
+}
+
+static void raw_heat(RawTex *e)
+{
+    if (!e->hot) {
+        e->hot = 1;
+        e->page = 0;
+        e->waiting = 0;
+    }
+}
+
+static void raw_cooled(RawTex *e)
+{
+    uint8_t *s = e->mem + e->off;
+    uint64_t n = e->end - e->off, sig = 0;
+    e->hot = 0;
+    e->seen = raw_sig_mapped(s, n, &sig) ? sig : e->seen;
+    if (!e->moved) {
+        return;
+    }
+    e->moved = false;
+    raw_mark(s, n, &e->mark);
+    e->at_init = true;
+    e->again = false;
+    e->lo = e->off;
+    e->hi = e->end;
+    raw_init_note((uint64_t)(uintptr_t)(e->mem + e->base), e->end - e->base, e->off - e->base,
+                  &e->mark, false);
+    if (++g_raw_late <= RAW_LOG_MORE) {
+        const NvnTexHost *t = nvn_tex_host(e->slot);
+        O2N_INFO("NVN: texture %u (format 0x%x, %ux%u; pool %u + 0x%lx, 0x%lx bytes): Switch 2 "
+                 "tiled data written after init with no flush, converted at a submit",
+                 e->slot, t ? t->format : 0, t ? t->width : 0, t ? t->height : 0, e->pool_slot,
+                 (unsigned long)e->base, (unsigned long)(e->end - e->base));
+    }
+}
+
+static bool raw_scan(RawTex *e, uint32_t *pages, uint64_t *bytes)
+{
+    uint8_t *s = e->mem + e->off;
+    uint64_t n = e->end - e->off;
+    bool moved = false;
+    if (e->page == e->npages) {
+        e->page = 0;
+        e->waiting = 0;
+    }
+    while (*pages) {
+        if (e->page == e->npages) {
+            if (!e->waiting) {
+                raw_cooled(e);
+            }
+            return moved;
+        }
+        uint32_t k = e->page;
+        uint64_t at = (uint64_t)k * RAW_PAGE, len = n - at < RAW_PAGE ? n - at : RAW_PAGE;
+        uint32_t fp = raw_page_fp(e, k);
+        uint32_t *old = &g_raw_fp[e->fp0 + k];
+        uint16_t *was = &g_raw_fp_new[e->fp0 + k];
+        (*pages)--;
+        if (!fp || fp == *old) {
+            *was = 0;
+        } else if (*was == raw_fp16(fp)) {
+            if (len > *bytes) {
+                return moved;
+            }
+            *bytes -= len;
+            raw_swap(s + at, len);
+            dcache_flush(s + at, len);
+            *old = raw_page_fp(e, k);
+            *was = 0;
+            g_raw_late_bytes += len;
+            moved = e->moved = true;
+        } else {
+            *was = raw_fp16(fp);
+            e->waiting++;
+        }
+        e->page++;
+    }
+    return moved;
+}
+
+static void raw_cold_pages(uint32_t *pages)
+{
+    for (uint32_t tries = 0; tries < g_raw_n && *pages; tries++) {
+        RawTex *e = &g_raw[g_raw_cold % g_raw_n];
+        if (!e->npages || e->hot || !raw_live(e)) {
+            g_raw_cold++;
+            g_raw_cold_page = 0;
+            continue;
+        }
+        while (g_raw_cold_page < e->npages && *pages) {
+            uint32_t k = g_raw_cold_page++;
+            uint32_t fp = raw_page_fp(e, k);
+            (*pages)--;
+            if (fp && fp != g_raw_fp[e->fp0 + k]) {
+                raw_heat(e);
+                g_raw_cold++;
+                g_raw_cold_page = 0;
+                return;
+            }
+        }
+        if (g_raw_cold_page >= e->npages) {
+            g_raw_cold++;
+            g_raw_cold_page = 0;
+        }
+    }
+}
+
+static void raw_refresh(RawTex *e, uint64_t a, uint64_t b)
+{
+    if (!e->npages || b <= a) {
+        return;
+    }
+    uint32_t k0 = (uint32_t)((a - e->off) / RAW_PAGE), k1 = (uint32_t)((b - 1 - e->off) / RAW_PAGE);
+    for (uint32_t k = k0; k <= k1 && k < e->npages; k++) {
+        g_raw_fp[e->fp0 + k] = raw_page_fp(e, k);
+        g_raw_fp_new[e->fp0 + k] = 0;
+    }
+    uint64_t sig = 0;
+    e->seen = raw_sig_mapped(e->mem + e->off, e->end - e->off, &sig) ? sig : e->seen;
+}
+
+bool o2n_nvn_raw_sweep(void)
+{
+    if (!__atomic_load_n(&g_nvn_raw_sweep, __ATOMIC_RELAXED) ||
+        !__atomic_load_n(&g_raw_fp_used, __ATOMIC_RELAXED)) {
+        return false;
+    }
+    uint32_t looks = RAW_SWEEP_LOOKS, pages = RAW_SWEEP_PAGES, cold = RAW_SWEEP_COLD;
+    uint64_t bytes = RAW_SWEEP_BYTES;
+    bool moved = false;
+    o2n_spin_lock(&g_raw_lock);
+    uint64_t t0 = armGetSystemTick();
+    for (uint32_t k = 0; k < g_raw_n && looks; k++) {
+        RawTex *e = &g_raw[g_raw_cursor++ % g_raw_n];
+        uint64_t sig = 0;
+        if (!e->npages || e->hot || !raw_live(e)) {
+            continue;
+        }
+        looks--;
+        if (raw_sig_mapped(e->mem + e->off, e->end - e->off, &sig) && sig != e->seen) {
+            e->seen = sig;
+            raw_heat(e);
+        }
+    }
+    raw_cold_pages(&cold);
+    uint32_t h0 = g_raw_hot++;
+    for (uint32_t i = 0; i < g_raw_n && pages; i++) {
+        RawTex *e = &g_raw[(h0 + i) % g_raw_n];
+        if (e->npages && e->hot) {
+            if (raw_live(e)) {
+                moved |= raw_scan(e, &pages, &bytes);
+            } else {
+                e->hot = 0;
+            }
+        }
+    }
+    uint64_t dt = armGetSystemTick() - t0;
+    g_raw_sweeps++;
+    g_raw_sweep_ticks += dt;
+    g_raw_sweep_max = dt > g_raw_sweep_max ? dt : g_raw_sweep_max;
+    o2n_spin_unlock(&g_raw_lock);
+    return moved;
 }
 
 /* Whether candidate o, converted at its init, still holds what it was left
@@ -1789,7 +2117,11 @@ static bool raw_add(const NvnTex *t, bool at_init, uint64_t skip)
                                 .off = off + skip,
                                 .end = off + t->storage_size,
                                 .gpu = t->gpu,
-                                .base = off};
+                                .base = off,
+                                .mem = p->mem,
+                                .serial = p->slot && p->slot <= NVN_MAX_POOLS
+                                              ? g_nvn.pools[p->slot - 1].serial
+                                              : 0};
     __atomic_fetch_add(&g_raw_in_pool[raw_pool_ix(p->slot)], 1, __ATOMIC_RELAXED);
     g_raw_made++;
     __atomic_store_n(&h->raw, 1, __ATOMIC_RELAXED);
@@ -1907,6 +2239,9 @@ static void raw_drop(const NvnTex *t, bool gpu_write)
     if (!t || t->magic != NVN_TEX_MAGIC) {
         return;
     }
+    if (gpu_write) {
+        raw_unwatch_over(t);
+    }
     NvnTexHost *h = nvn_tex_host(t->slot);
     if (!h || !__atomic_load_n(&h->raw, __ATOMIC_RELAXED)) {
         return;
@@ -2002,6 +2337,7 @@ static void raw_flush(const NvnPool *p, int64_t off, size_t n)
         }
         if (changed) {
             g_raw_bytes += b - a;
+            raw_refresh(e, a, b);
         }
         if (e->lo == e->off && e->hi == e->end) {
             if (g_raw_done < RAW_LOG_FIRST) {
@@ -2067,11 +2403,27 @@ static void raw_summary(bool final)
              iflushed = g_raw_init_flushed, irewritten = g_raw_init_rewritten,
              ioverlaps = g_raw_init_overlaps, igrown = g_raw_init_grown, taken = g_raw_taken,
              noted = g_raw_init_noted_flush;
-    uint32_t left = g_raw_n;
+    uint64_t late = g_raw_late, late_bytes = g_raw_late_bytes, unwatched = g_raw_unwatched,
+             overlapped = g_raw_overlapped, gpu_over = g_raw_gpu_over, sweeps = g_raw_sweeps,
+             sweep_us = armTicksToNs(g_raw_sweep_ticks) / 1000ull,
+             sweep_max_us = armTicksToNs(g_raw_sweep_max) / 1000ull;
+    uint32_t left = g_raw_n, fp_used = g_raw_fp_used;
     show = show || (!final && idone + iagain != g_raw_init_logged);
+    bool show_late =
+        late != g_raw_late_logged || (final && (late || unwatched || overlapped || gpu_over));
     g_raw_logged = done;
     g_raw_init_logged = idone + iagain;
+    g_raw_late_logged = late;
     o2n_spin_unlock(&g_raw_lock);
+    if (show_late) {
+        O2N_INFO("NVN: tiled CPU data written after init: %lu conversions at submits (%lu MiB; "
+                 "%lu sweeps, %lu us in all, longest %lu us); not watched: %lu over another, "
+                 "%lu with no room, %lu written by the GPU; %u of %u page marks used",
+                 (unsigned long)late, (unsigned long)(late_bytes >> 20), (unsigned long)sweeps,
+                 (unsigned long)sweep_us, (unsigned long)sweep_max_us,
+                 (unsigned long)overlapped, (unsigned long)unwatched, (unsigned long)gpu_over,
+                 fp_used, RAW_FP_MAX);
+    }
     if (show) {
         O2N_INFO("NVN: Switch 2 tiled CPU data: %lu candidate textures, %lu converted whole at a "
                  "flush (%lu MiB exchanged), %u waiting, %lu written by the GPU, %lu dropped "
@@ -3643,6 +3995,7 @@ static void nvnMemoryPoolFinalize(NvnPool *p)
     /* Pending pages the service thread did not end (no call): no sweep reads
        the pool's pages once the game may free its memory. */
     nocpu_pend_pool_gone(p->slot);
+    raw_pool_gone(p->slot);
     o2n_free_keep_note(&g_o2n_free_keep, (uint64_t)(uintptr_t)h->cpu, h->size);
     __atomic_store_n(&h->used, 0, __ATOMIC_RELEASE);
     p->magic = 0;
@@ -4327,8 +4680,14 @@ static bool nvnTextureInitialize(NvnTex *t, const NvnTexBuilder *b)
     /* Converted first, so the watch keeps the converted bytes as its
        reference. */
     bool watched = pkg_watched(&rec);
-    if (raw_add(&rec, watched, skip) && watched) {
-        raw_init(&rec, skip);
+    if (rec.flags & (NVN_TEX_IMAGE | NVN_TEX_VIDEO_DECODE)) {
+        raw_unwatch_over(&rec);
+    }
+    if (raw_add(&rec, watched, skip)) {
+        if (watched) {
+            raw_init(&rec, skip);
+        }
+        raw_watch(&rec);
     }
     if (pkg_watched(&rec)) {
         pkg_init(&rec, skip);
@@ -10411,6 +10770,7 @@ uint32_t o2n_nvn_movie_write(const void *p, const void *rgba, int w, int h)
     }
     NvnCopyRegion r = {0, 0, 0, w, h, 1};
     size_t row, bytes;
+    raw_drop(t, true);
     uint8_t *dst = texel_base(t, &r, &row, &bytes);
     if (dst) {
         const uint8_t *s = rgba;

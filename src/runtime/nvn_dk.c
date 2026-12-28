@@ -11453,9 +11453,18 @@ void o2n_nvn_rx_first_image(void)
 #define DD_SBUF_DESC_MAX (256u << 10)
 #define DD_STREAM_ZERO_BYTES 16u
 
-enum { DD_TAG_REC = 1, DD_TAG_MEM = 2, DD_TAG_PRESENT = 3, DD_TAG_TEX = 4, DD_TAG_GPU = 5 };
+enum {
+    DD_TAG_REC = 1,
+    DD_TAG_MEM = 2,
+    DD_TAG_PRESENT = 3,
+    DD_TAG_TEX = 4,
+    DD_TAG_GPU = 5,
+    DD_TAG_C2TEX = 6,
+};
 #define DD_GPU_BYTES (8u << 20)
 #define DD_GPU_MAX 512u
+#define DD_C2_MAX 8u
+#define DD_C2_BYTES (64u << 10)
 #define DD_TEX_MAX 512u
 #define DD_TEX_BYTES (8u << 20)
 #define DD_TEX_TOTAL (48ull << 20) /* all of a dump's texels: the card write stalls the game */
@@ -11470,6 +11479,7 @@ enum {
     DD_MEM_INDIRECT = 7,
     DD_MEM_TEXTURE = 8, /* the texture descriptor a handle names, as the GPU reads it */
     DD_MEM_SSBO_DESC = 9,
+    DD_MEM_C2TEX = 10,
     DD_MEM_SAME = 0x100,
 };
 #define DD_SEEN 4096u /* power of two */
@@ -11489,6 +11499,16 @@ typedef struct {
     uint32_t queue, kind, slot, size;
     uint64_t present, record, addr, at, gen;
 } DdGpu;
+typedef struct {
+    uint32_t queue, when, binding, image;
+    uint64_t present, record, key;
+    uint32_t handle, slot, view_set, view_format;
+    uint32_t format, width, height, pool;
+    uint32_t buffer, tbuf_bpp, ok, ntic;
+    int64_t poff;
+    uint64_t gpu, bytes;
+    uint32_t tic[8];
+} DdC2Tex;
 
 typedef struct {
     uint32_t slot, w, h, fmt;
@@ -11538,6 +11558,8 @@ static struct {
     uint64_t ggpu, gused, ggen;
     uint32_t ngpu, gskipped;
     DdGpu gpu[DD_GPU_MAX];
+    uint32_t nc2;
+    DdC2Tex c2[DD_C2_MAX];
 } g_dd;
 
 /* The record extras of the draw dump (g_rx), after each change of its
@@ -11862,7 +11884,7 @@ static void dd_start(uint64_t n)
     g_dd.gmb = memblock_create(&mm);
     g_dd.gcpu = g_dd.gmb ? dkMemBlockGetCpuAddr(g_dd.gmb) : NULL;
     g_dd.ggpu = g_dd.gmb ? dkMemBlockGetGpuAddr(g_dd.gmb) : 0;
-    g_dd.ngpu = g_dd.gskipped = 0;
+    g_dd.ngpu = g_dd.gskipped = g_dd.nc2 = 0;
     g_dd.gused = 0;
     if (g_dd.trig) {
         g_dd.to = n + g_dd.frames;
@@ -12241,6 +12263,100 @@ static void dd_desc_sbufs(const NvnQueueHost *q, uint32_t dk_stage, uint32_t ns)
     }
 }
 
+static const uint64_t k_dd_c2_keys[] = {0x3ad46f6159bdf982ull, 0xab970fe1d52b6dc0ull};
+
+static bool dd_c2_key(uint64_t key)
+{
+    for (uint32_t i = 0; i < sizeof(k_dd_c2_keys) / sizeof(k_dd_c2_keys[0]); i++) {
+        if (k_dd_c2_keys[i] == key) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void dd_c2_put(const NvnQueueHost *q, DdC2Tex *e, uint32_t when)
+{
+    const uint32_t *w = tic_words(&q->rs, e->handle & 0xFFFFFu);
+    e->queue = (uint32_t)(q - g_nvn.queues) + 1;
+    e->when = when;
+    e->present = g_presents_seen;
+    e->record = q->records;
+    e->ntic = w ? 8u : 0u;
+    if (w) {
+        memcpy(e->tic, w, sizeof(e->tic));
+    } else {
+        memset(e->tic, 0, sizeof(e->tic));
+    }
+    dd_entry(DD_TAG_C2TEX, e, sizeof(*e), NULL, 0);
+    uint64_t n = e->bytes < DD_C2_BYTES ? e->bytes : DD_C2_BYTES;
+    dd_gpu_copy(q, DD_MEM_C2TEX, when << 16 | e->image << 8 | e->binding, e->gpu, (uint32_t)n);
+}
+
+static void dd_c2_dispatch(const NvnQueueHost *q)
+{
+    const NvnProgHost *p = nvn_prog_host(q->rs.cprog);
+    for (uint32_t i = 0; p && p->state == 1 && i < p->n; i++) {
+        const NvnShader *sh = p->sh[i];
+        if (!sh || sh->dk_stage != DkStage_Compute || !dd_c2_key(sh->key)) {
+            continue;
+        }
+        for (uint32_t k = 0; k < sh->nc2tex; k++) {
+            const NvnC2Tex *t = &sh->c2tex[k];
+            if (!(t->kind & O2N_PACK_C2_UBO)) {
+                continue;
+            }
+            DdC2Tex e = {0};
+            e.binding = t->binding;
+            e.image = (t->kind & O2N_PACK_C2_IMAGE) != 0;
+            e.key = sh->key;
+            e.handle = ubo_tex(&q->rs, NVN_STAGE_COMPUTE, sh, t);
+            uint32_t id = e.handle & 0xFFFFFu;
+            const NvnRegEntry *r = e.image ? nvn_reg_find_image(id) : nvn_reg_find(false, id);
+            const NvnTexHost *h = r ? nvn_tex_host(r->slot) : NULL;
+            if (r) {
+                e.slot = r->slot;
+                e.view_set = r->view.set;
+                e.view_format = r->view.format;
+            }
+            if (h) {
+                e.format = h->format;
+                e.width = h->width;
+                e.height = h->height;
+                e.pool = h->pool;
+                e.buffer = h->buffer;
+                e.tbuf_bpp = h->tbuf_bpp;
+                e.ok = h->ok;
+                e.poff = h->poff;
+                e.gpu = h->gpu;
+                e.bytes = h->bytes;
+            }
+            dd_c2_put(q, &e, 0);
+            uint32_t j = 0;
+            while (j < g_dd.nc2 && (g_dd.c2[j].image != e.image || g_dd.c2[j].handle != e.handle)) {
+                j++;
+            }
+            if (j < DD_C2_MAX) {
+                g_dd.c2[j] = e;
+                g_dd.nc2 = j < g_dd.nc2 ? g_dd.nc2 : j + 1;
+            }
+        }
+    }
+}
+
+static void dd_c2_draw(const NvnQueueHost *q)
+{
+    uint32_t qn = (uint32_t)(q - g_nvn.queues) + 1, kept = 0;
+    for (uint32_t j = 0; j < g_dd.nc2; j++) {
+        if (g_dd.c2[j].queue != qn) {
+            g_dd.c2[kept++] = g_dd.c2[j];
+            continue;
+        }
+        dd_c2_put(q, &g_dd.c2[j], 1);
+    }
+    g_dd.nc2 = kept;
+}
+
 static void dd_record(const NvnQueueHost *q, uint32_t op, const void *pl, uint32_t size)
 {
     uint32_t qi = (uint32_t)(q - g_nvn.queues);
@@ -12326,6 +12442,7 @@ static void dd_record(const NvnQueueHost *q, uint32_t op, const void *pl, uint32
             }
         }
         dd_desc_sbufs(q, DkStage_Compute, NVN_STAGE_COMPUTE);
+        dd_c2_dispatch(q);
         g_dd.ggen++;
         return;
     }
@@ -12333,6 +12450,9 @@ static void dd_record(const NvnQueueHost *q, uint32_t op, const void *pl, uint32
     if (op != OP_DRAW && op != OP_DRAW_IDX && !indirect) {
         g_dd.ggen += op == OP_BARRIER;
         return;
+    }
+    if (g_dd.nc2) {
+        dd_c2_draw(q);
     }
     /* Vertex rows [lo, hi] and instance rows [ilo, ihi] (before the divisor). */
     int64_t lo = 0, hi = -1, ilo = 0, ihi = -1;
@@ -17576,7 +17696,17 @@ static uint32_t submit(uint32_t slot, uint32_t n, const uint64_t *handles, uint3
     rx_set(RX_FR, o2n_log_get_level() >= O2N_LOG_INFO);
     g_pg_unshown += q->rs.unshown;
     o2n_nvn_nocpu_sweep();
+    static uint64_t raw_at;
+    uint64_t raw_now = armGetSystemTick();
+    bool raw_moved = false;
+    if (raw_now - raw_at >= armNsToTicks(RAW_SWEEP_EVERY_NS)) {
+        raw_at = raw_now;
+        raw_moved = o2n_nvn_raw_sweep();
+    }
     ring_begin(q);
+    if (raw_moved) {
+        dkCmdBufBarrier(q->cb, DkBarrier_None, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+    }
     if (g_gsf_n) {
         fold_gpuw_prune();
         fold_cpu_forget(); /* pools change between submits */

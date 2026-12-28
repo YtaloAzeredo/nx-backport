@@ -202,8 +202,16 @@ O `CHANGELOG.md` é o histórico do Ounce2NX até a 0.1.6, mantido como está.
   regiões ao mesmo tempo (o sistema de level sets do jogo e as LevelSequences
   que o núcleo importa; não há cvar nem ini que escolha menos): depois do
   primeiro segundo, um pedido de nível por vez
-  (`s.MaxLevelRequestsAtOnceWhileInMatch = 1`). Testes em
-  `tests/test_cvarpack.py`, com um pak montado no próprio teste.
+  (`s.MaxLevelRequestsAtOnceWhileInMatch = 1`). A ferramenta também impede
+  que pacotes carreguem (`utoc` e `block` no `cvars.ini`): o leitor de
+  IoStore (`tools/shaders/o2n_iostore.py`) passa a ler o índice de diretórios
+  da tabela, e o tipo do chunk de dados de cada pacote bloqueado vira 0 no
+  pacote de sobreposição, de modo que a busca na tabela não o acha mais. No
+  Orbitals, o bloqueado é o `DA_CinematicDebug`, a lista de cinemáticas do
+  menu de debug, que o GameState importa e que puxa 60 LevelSequences e
+  níveis de outras regiões para toda partida (uns 270 MiB). Testes em
+  `tests/test_cvarpack.py` e `tests/test_iostore.py`, com um pak e uma
+  tabela montados no próprio teste.
 - **Runtime, lista de shaders faltando:** no original, o
   `shaders-missing.txt` só era aberto (e esvaziado) quando o primeiro shader
   faltava, então uma rodada sem faltas deixava a lista de uma rodada
@@ -222,8 +230,11 @@ O `CHANGELOG.md` é o histórico do Ounce2NX até a 0.1.6, mantido como está.
   autoteste no boot (`half_test` em `src/runtime/nvn_selftest.c`) confere
   as médias e a devolução e, se falhar, desliga o recurso naquela
   execução. O log de memória e o censo de texturas mostram quantas
-  texturas foram reduzidas e quantos MiB voltaram. O perfil do Orbitals
-  liga a chave: no menu, 18 texturas assim somam 304 MiB.
+  texturas foram reduzidas e quantos MiB voltaram. No Orbitals a chave fica
+  desligada: o jogo escreve dados novos nessas texturas depois de criá-las
+  (na rodada 13, toda a memória devolvida das 19 texturas reduzidas voltou a
+  ser mapeada, com outros dados), então as imagens pela metade ficam velhas
+  e a memória não volta.
 - **Runtime, diagnóstico das texturas pela metade:** o log diz por que uma
   textura elegível ao `texture_half_unmipped` ficou no tamanho cheio
   (layout, pool com cache de CPU, armazenamento que não pode ser devolvido,
@@ -236,6 +247,28 @@ O `CHANGELOG.md` é o histórico do Ounce2NX até a 0.1.6, mantido como está.
   quando os primeiros 4 KiB são zero (para converter e reduzir atlas com o
   canto transparente) foi desfeita: no Orbitals, a rodada em que ela entrou
   foi a primeira com os retratos da seleção de personagens quebrados.
+- **Runtime, dados escritos nas texturas depois de criadas:** o jogo escreve
+  dados novos, no tiling do Switch 2, em texturas de pools visíveis para a
+  CPU depois do `nvnTextureInitialize`, e nunca dá flush (no Switch 2 o
+  flush não é preciso). Nem a conversão no init nem a do flush pegavam esses
+  dados: no Orbitals, são os retratos listrados da seleção de personagens.
+  Agora o runtime guarda uma marca de cada página de 4 KiB das texturas
+  candidatas (as mesmas do `raw_init` e do `raw_flush`). No envio à GPU, no
+  máximo a cada 8 ms, ele olha a assinatura de 32 candidatas em rodízio e
+  128 páginas paradas. Uma página que mudou e leu igual em duas varreduras
+  seguidas é convertida, até 1 MiB por varredura, e em seguida os caches de
+  textura e L2 da GPU são invalidados (`o2n_nvn_raw_sweep` em
+  `src/runtime/nvn.c`, chamada em `submit` de `src/runtime/nvn_dk.c`). A
+  textura convertida ganha marca nova, como se tivesse sido convertida no
+  init, para que um flush ou uma textura refeita por cima não a troquem de
+  volta. Não são vigiadas as texturas de imagem (escritas por shader) e de
+  vídeo, as candidatas sobre armazenamento em que a GPU escreve (render
+  target, cópia, clear, resolve) e as texturas dos quadros de filme que o
+  runtime escreve. Um autoteste no boot (`rawlate_test` em
+  `src/runtime/nvn_selftest.c`) escreve dados depois do init sem flush, de
+  novo, em parte e sobre dados convertidos no init, e confere a conversão;
+  se falhar, a varredura fica desligada naquela execução. O log mostra as
+  conversões, o tempo das varreduras e as candidatas não vigiadas.
 - **Runtime, dump de draws (`drawdump.txt`):** o dump passa a levar os
   storage buffers que um shader acha por descritores num uniform buffer
   (tipo de memória 9, `DD_MEM_SSBO_DESC`, até 256 KiB cada, com a binding
@@ -250,6 +283,14 @@ O `CHANGELOG.md` é o histórico do Ounce2NX até a 0.1.6, mantido como está.
   barreiras) e gravado no fim, depois de a GPU parar (registro de tag 5,
   `dd_gpu_copy` e `dd_gpu_out`). Os dispatches passam a levar os uniform
   buffers, storage buffers e buffers por descritores do estágio de compute.
+  Para dois shaders de compute do Orbitals (o que monta os InstanceIds do
+  fundo do menu e o que zera as contagens antes dele), o dump grava, de cada
+  textura ou imagem que o shader acha por handle num uniform buffer, a
+  entrada do registro, o formato, a largura, o pool, o endereço e as 8
+  palavras do descritor (registro de tag 6), no dispatch e na primeira draw
+  depois dele, e copia pela GPU até 64 KiB do buffer de cada uma
+  (`dd_c2_dispatch` e `dd_c2_draw`). É uma captura de diagnóstico, com as
+  chaves dos shaders fixas no código, para tirar quando a causa for achada.
 - **Runtime, texturas por tipo:** a lista das maiores texturas ganhou uma
   linha que soma as vivas por tipo: 2D de um nível que o jogo preenche
   (interface), 2D de um nível que ele renderiza, profundidade, 2D com

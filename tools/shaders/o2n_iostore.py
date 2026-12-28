@@ -12,9 +12,73 @@ CHUNK_SHADER_CODE = 9
 HEADER = struct.Struct("<16sBBHIIIIIIIIIQ16sBBHIQII40s")
 BLOCK_ENTRY = 12
 ENCRYPTED = 2
+SIGNED = 4
+INDEXED = 8
+NO_ENTRY = 0xFFFFFFFF
 SHADER_LIBRARY_VERSION = 1
 LIBRARY_ARRAYS = (20, 20, 12, 8, 8, 16, 4)
 GROUP_MASK = (1 << 30) - 1
+
+
+def index_string(buf: bytes, at: int) -> tuple[str, int]:
+    (n,) = struct.unpack_from("<i", buf, at)
+    at += 4
+    if n < 0:
+        end = at - 2 * n
+        if end > len(buf):
+            raise ValueError("IoStore directory index cut short")
+        return buf[at:end].decode("utf-16-le").rstrip("\0"), end
+    if at + n > len(buf):
+        raise ValueError("IoStore directory index cut short")
+    return buf[at : at + n].decode("utf-8").rstrip("\0"), at + n
+
+
+def read_index(buf: bytes) -> dict[str, int]:
+    try:
+        mount, at = index_string(buf, 0)
+        (nd,) = struct.unpack_from("<i", buf, at)
+        dirs = [struct.unpack_from("<4I", buf, at + 4 + 16 * i) for i in range(nd)]
+        at += 4 + 16 * nd
+        (nf,) = struct.unpack_from("<i", buf, at)
+        files = [struct.unpack_from("<3I", buf, at + 4 + 12 * i) for i in range(nf)]
+        at += 4 + 12 * nf
+        (ns,) = struct.unpack_from("<i", buf, at)
+        at += 4
+        strings = []
+        for _ in range(ns):
+            text, at = index_string(buf, at)
+            strings.append(text)
+    except (struct.error, UnicodeError):
+        raise ValueError("IoStore directory index is damaged") from None
+    root = "/".join(part for part in mount.split("/") if part and part != "..")
+    out: dict[str, int] = {}
+    seen = set()
+    todo = [(0, root)] if dirs else []
+    while todo:
+        di, prefix = todo.pop()
+        if di >= len(dirs) or di in seen:
+            raise ValueError("IoStore directory index is damaged")
+        seen.add(di)
+        name, child, _, first = dirs[di]
+        path = prefix
+        if name != NO_ENTRY:
+            if name >= len(strings):
+                raise ValueError("IoStore directory index is damaged")
+            path = "%s/%s" % (prefix, strings[name]) if prefix else strings[name]
+        f, steps = first, 0
+        while f != NO_ENTRY:
+            if f >= len(files) or files[f][0] >= len(strings) or steps > len(files):
+                raise ValueError("IoStore directory index is damaged")
+            leaf = strings[files[f][0]]
+            out["%s/%s" % (path, leaf) if path else leaf] = files[f][2]
+            f, steps = files[f][1], steps + 1
+        c = child
+        while c != NO_ENTRY:
+            if c >= len(dirs):
+                raise ValueError("IoStore directory index is damaged")
+            todo.append((c, path))
+            c = dirs[c][2]
+    return out
 
 
 def partition_paths(utoc: str, count: int) -> list[str]:
@@ -32,7 +96,7 @@ class Container:
             raise ValueError("IoStore table cut short")
         head = HEADER.unpack_from(d)
         version, header_size, entries, block_count, block_entry_size = head[1], *head[4:8]
-        method_count, method_length, self.block_size = head[8:11]
+        method_count, method_length, self.block_size, index_size = head[8:12]
         partition_count, flags, seeds = head[12], head[15], head[18]
         self.partition_size, no_perfect_hash = head[19], head[20]
         if version not in VERSIONS:
@@ -50,8 +114,14 @@ class Container:
             pos += 4 * no_perfect_hash
         blocks_at, pos = pos, pos + BLOCK_ENTRY * block_count
         names_at, pos = pos, pos + method_length * method_count
+        if flags & SIGNED and len(d) >= pos + 4:
+            (hash_size,) = struct.unpack_from("<i", d, pos)
+            pos += 4 + 2 * hash_size + 20 * block_count
+        index_at, pos = pos, pos + (index_size if flags & INDEXED else 0)
         if len(d) < pos:
             raise ValueError("IoStore table cut short")
+        self.ids_at = ids_at
+        self.paths = read_index(d[index_at:pos]) if flags & INDEXED and index_size else {}
         self.chunk_ids = [d[ids_at + 12 * i : ids_at + 12 * i + 12] for i in range(entries)]
         self.spans = d[spans_at : spans_at + 10 * entries]
         self.blocks = d[blocks_at : blocks_at + BLOCK_ENTRY * block_count]

@@ -140,7 +140,11 @@ python3 -I tools/host/o2n_cvarpack.py <dump>/updates/<versão>/romfs games/<past
 
 O `cvars.ini` diz o `.pak`, o ini e os arquivos que o jogo nunca lê e cujo
 espaço o ini novo ocupa (`pak`, `ini`, `room`). Depois vem uma seção por
-perfil de dispositivo, com linhas `cvar = valor`. Aponte o `movie_pack` do
+perfil de dispositivo, com linhas `cvar = valor`. Antes da primeira seção,
+`utoc` e `block` (sempre juntos) impedem que pacotes carreguem: `utoc` é a
+tabela do contêiner IoStore e `block`, os caminhos dos pacotes no índice dela,
+separados por espaço. O carregador do jogo deixa de achar o dado de cada um
+(1 byte no pacote de sobreposição para cada pacote). Aponte o `movie_pack` do
 `local.ini` para o pacote e envie com
 `python3 -I scripts/sdftp.py push-movies games/<pasta>`. Cada jogo tem um
 só `movies.pack`: o de cvars toma o lugar do de vídeos.

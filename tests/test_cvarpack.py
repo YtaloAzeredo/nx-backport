@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tests.iostore_build import chunk_id, write_container
 from tests.paths import REPO, add_tool_paths
 
 add_tool_paths()
@@ -14,6 +15,10 @@ import o2n_cvarpack
 import o2n_movies
 
 PAK = "Game/Content/Paks/Game-Switch2.pak"
+UTOC = "Game/Content/Paks/Game-Switch2.utoc"
+DEBUG = "Game/Content/Debug/DA_Debug.uasset"
+BULK = "Game/Content/Debug/DA_Debug.ubulk"
+KEPT = "Game/Content/Maps/Kept.umap"
 INI = "Game/Platforms/Switch2/Config/Switch2DeviceProfiles.ini"
 ROOM = ["Engine/Config/Layouts/A.ini", "Engine/Config/Layouts/B.ini"]
 BEFORE = "Game/Content/Before.bin"
@@ -271,6 +276,55 @@ class CvarPackTest(unittest.TestCase):
                 self.assertEqual(r["file_size"], len(blob))
                 original = blob[r["offset"] : r["offset"] + min(len(r["data"]), CHECK)]
                 self.assertEqual(r["check"], o2n_movies.fnv64(original))
+
+    def make_toc(self) -> bytes:
+        chunks = [
+            (chunk_id(11, 1), pattern(40, 5)),
+            (chunk_id(12, 1), pattern(40, 6)),
+            (chunk_id(12, 2), pattern(40, 7)),
+        ]
+        files = [(KEPT, 0), (DEBUG, 1), (BULK, 2)]
+        base = str(self.romfs / UTOC)[: -len(".utoc")]
+        return Path(write_container(base, chunks, files=files)).read_bytes()
+
+    def blocking(self, block: str) -> str:
+        return (
+            SETTINGS + "utoc = %s\nblock = %s\n" % (UTOC, block) + CVARS[CVARS.index("[Switch2]") :]
+        )
+
+    def test_block_clears_the_package_chunk_type_in_the_toc(self):
+        self.make(self.blocking(DEBUG))
+        toc = self.make_toc()
+        self.run_tool()
+        ranges = [r for r in read_pack(self.out) if r["path"] == UTOC]
+        at = 144 + 12 * 1 + 11
+        self.assertEqual(len(ranges), 1)
+        self.assertEqual(ranges[0]["offset"], at)
+        self.assertEqual(ranges[0]["data"], b"\0")
+        self.assertEqual(ranges[0]["file_size"], len(toc))
+        self.assertEqual(ranges[0]["check"], o2n_movies.fnv64(toc[at : at + 1]))
+        self.assertEqual(len(read_pack(self.out)), 4)
+
+    def test_block_of_a_path_not_in_the_index_fails(self):
+        self.make(self.blocking("Game/Content/Debug/Missing.uasset"))
+        self.make_toc()
+        with self.assertRaisesRegex(o2n_cvarpack.Error, r"Missing\.uasset is not in"):
+            self.run_tool()
+        self.assertFalse(self.out.exists())
+
+    def test_block_of_a_chunk_that_is_not_package_data_fails(self):
+        self.make(self.blocking(BULK))
+        self.make_toc()
+        with self.assertRaisesRegex(o2n_cvarpack.Error, r"DA_Debug\.ubulk.*type 2"):
+            self.run_tool()
+
+    def test_block_and_utoc_come_together(self):
+        for extra in ("utoc = %s\n" % UTOC, "block = %s\n" % DEBUG):
+            with self.subTest(extra):
+                self.make(SETTINGS + extra + "[Switch2]\nr.A = 1\n")
+                self.make_toc()
+                with self.assertRaisesRegex(o2n_cvarpack.Error, r"utoc = and block = "):
+                    self.run_tool()
 
     def test_unknown_section_fails(self):
         self.make(SETTINGS + "\n[Switch9]\nr.Beta = 5\n")

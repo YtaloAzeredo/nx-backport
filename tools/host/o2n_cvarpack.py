@@ -8,6 +8,7 @@ from typing import NamedTuple
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "shaders"))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import o2n_iostore
 import o2n_movies
 import o2n_oodle
 from o2n_shextract import UeReader
@@ -29,6 +30,8 @@ BOM = b"\xef\xbb\xbf"
 PROFILE_SUFFIX = " DeviceProfile"
 CVAR = "+CVars="
 SETTINGS = ("pak", "ini", "room")
+OPTIONAL = ("utoc", "block")
+EXPORT_BUNDLE_DATA = 1
 
 
 class Error(Exception):
@@ -40,6 +43,8 @@ class Cvars(NamedTuple):
     ini: str
     room: list[str]
     edits: dict[str, dict[str, str]]
+    utoc: str = ""
+    block: list[str] = []
 
 
 class Entry(NamedTuple):
@@ -87,10 +92,10 @@ def read_cvars(path: str) -> Cvars:
             raise Error("%s: not %s line" % (at, what))
         key, value = (s.strip() for s in line.split("=", 1))
         if section is None:
-            if key not in SETTINGS or key in settings:
+            if key not in SETTINGS + OPTIONAL or key in settings:
                 raise Error(
                     "%s: %s is not a setting, or comes twice (before the first section: %s)"
-                    % (at, key, ", ".join(SETTINGS))
+                    % (at, key, ", ".join(SETTINGS + OPTIONAL))
                 )
             settings[key] = value
             continue
@@ -102,7 +107,49 @@ def read_cvars(path: str) -> Cvars:
     for key in SETTINGS:
         if not settings.get(key):
             raise Error("%s: no %s = line before the first section" % (path, key))
-    return Cvars(settings["pak"], settings["ini"], settings["room"].split(), edits)
+    utoc, block = settings.get("utoc", ""), settings.get("block", "").split()
+    if bool(utoc) != bool(block):
+        raise Error("%s: utoc = and block = come together, or not at all" % path)
+    return Cvars(settings["pak"], settings["ini"], settings["room"].split(), edits, utoc, block)
+
+
+def block_ranges(romfs: str, utoc: str, block: list[str]) -> list[dict]:
+    toc_path = os.path.join(romfs, utoc)
+    if not os.path.isfile(toc_path):
+        raise Error("no %s in %s" % (utoc, romfs))
+    try:
+        c = o2n_iostore.Container(toc_path)
+    except ValueError as e:
+        raise Error("%s: %s" % (utoc, e)) from None
+    with c, open(toc_path, "rb") as f:
+        size = os.fstat(f.fileno()).st_size
+        ranges = []
+        for name in block:
+            i = c.paths.get(name)
+            if i is None:
+                raise Error("%s is not in the index of %s" % (name, utoc))
+            cid = c.chunk_ids[i]
+            if cid[11] != EXPORT_BUNDLE_DATA:
+                raise Error(
+                    "%s is chunk %d of type %d in %s, not a package's data (type %d)"
+                    % (name, i, cid[11], utoc, EXPORT_BUNDLE_DATA)
+                )
+            if c.index_of(cid[:11] + b"\0") is not None:
+                raise Error("%s: %s has a chunk of type 0 already" % (utoc, name))
+            at = c.ids_at + 12 * i + 11
+            f.seek(at)
+            ranges.append(
+                {
+                    "path": utoc,
+                    "file_size": size,
+                    "offset": at,
+                    "data": b"\0",
+                    "check": o2n_movies.fnv64(f.read(1)),
+                    "name": name,
+                    "chunk": i,
+                }
+            )
+    return ranges
 
 
 def edit_ini(text: str, edits: dict[str, dict[str, str]], name: str) -> tuple[str, list]:
@@ -364,7 +411,8 @@ def make_pack(romfs: str, cvars_path: str, out: str) -> dict:
         }
         for at, d in pieces
     ]
-    o2n_movies.write_pack(out, ranges)
+    blocked = block_ranges(romfs, cv.utoc, cv.block) if cv.block else []
+    o2n_movies.write_pack(out, ranges + blocked)
     return {
         "changes": changes,
         "ini": cv.ini,
@@ -372,15 +420,17 @@ def make_pack(romfs: str, cvars_path: str, out: str) -> dict:
         "new": len(new),
         "used": len(data),
         "room": limit - start,
-        "ranges": len(ranges),
+        "ranges": len(ranges) + len(blocked),
         "size": os.path.getsize(out),
+        "blocked": [(r["path"], r["name"], r["chunk"]) for r in blocked],
     }
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
-        description="Sets cvars in a UE pak's device profile ini (from a profile's cvars.ini) "
-        "and writes the changed bytes as a RomFS overlay pack (movies.pack)."
+        description="Sets cvars in a UE pak's device profile ini (from a profile's cvars.ini), "
+        "optionally keeps packages of an IoStore container from loading (block =), and writes "
+        "the changed bytes as a RomFS overlay pack (movies.pack)."
     )
     ap.add_argument("romfs", help="the dump's romfs folder")
     ap.add_argument("cvars", help="the profile's cvars.ini")
@@ -400,6 +450,8 @@ def main(argv: list[str] | None = None) -> int:
         "o2n_cvarpack: %s: %d -> %d bytes, %d of the room's %d"
         % (r["ini"], r["old"], r["new"], r["used"], r["room"])
     )
+    for utoc, name, chunk in r["blocked"]:
+        print("o2n_cvarpack: %s: %s blocked (chunk %d)" % (utoc, name, chunk))
     print("o2n_cvarpack: %s: %d ranges, %d bytes" % (a.out, r["ranges"], r["size"]))
     return 0
 

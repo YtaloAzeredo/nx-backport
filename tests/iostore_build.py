@@ -2,6 +2,10 @@ import struct
 
 TOC_MAGIC = b"-==--==--==--==-"
 ONE_PARTITION = 2**64 - 1
+NONE = 0xFFFFFFFF
+INDEXED = 8
+SIGNED = 4
+MOUNT = "../../../"
 
 
 def chunk_id(n: int, chunk_type: int) -> bytes:
@@ -22,6 +26,8 @@ def write_container(
     flags=None,
     seeds=0,
     no_perfect_hash=0,
+    files=None,
+    signed=False,
 ) -> str:
     offsets = []
     blocks = []
@@ -43,8 +49,9 @@ def write_container(
         entries.append((where + len(parts[-1]), len(stored), len(piece), method_index))
         parts[-1] += stored
     if flags is None:
-        flags = 1 if method else 0
+        flags = (1 if method else 0) | (INDEXED if files else 0) | (SIGNED if signed else 0)
     names = [method] if method else []
+    dir_index = directory_index(files) if files else b""
     header = struct.pack(
         "<16sBBHIIIIIIIIIQ16sBBHIQII40s",
         TOC_MAGIC,
@@ -58,7 +65,7 @@ def write_container(
         len(names),
         32,
         block_size,
-        0,
+        len(dir_index),
         len(parts),
         0,
         bytes(16),
@@ -85,6 +92,9 @@ def write_container(
         toc += piece.to_bytes(3, "little") + bytes([index])
     for name in names:
         toc += name.encode().ljust(32, b"\0")
+    if signed:
+        toc += struct.pack("<i", 20) + b"\x5a" * (40 + 20 * len(entries))
+    toc += dir_index
     utoc = "%s.utoc" % path_base
     with open(utoc, "wb") as f:
         f.write(toc)
@@ -93,6 +103,44 @@ def write_container(
         with open(name, "wb") as f:
             f.write(data)
     return utoc
+
+
+def fstring(text: str) -> bytes:
+    raw = text.encode() + b"\0"
+    return struct.pack("<i", len(raw)) + raw
+
+
+def directory_index(files) -> bytes:
+    strings: list[str] = []
+    dirs = [[NONE, NONE, NONE, NONE]]
+    entries: list[list[int]] = []
+
+    def name(text: str) -> int:
+        if text not in strings:
+            strings.append(text)
+        return strings.index(text)
+
+    def child(parent: int, text: str) -> int:
+        at = dirs[parent][1]
+        while at != NONE:
+            if dirs[at][0] == name(text):
+                return at
+            at = dirs[at][2]
+        dirs.append([name(text), NONE, dirs[parent][1], NONE])
+        dirs[parent][1] = len(dirs) - 1
+        return len(dirs) - 1
+
+    for path, chunk in files:
+        *folders, leaf = path.split("/")
+        at = 0
+        for folder in folders:
+            at = child(at, folder)
+        entries.append([name(leaf), dirs[at][3], chunk])
+        dirs[at][3] = len(entries) - 1
+    out = fstring(MOUNT) + struct.pack("<i", len(dirs))
+    out += b"".join(struct.pack("<4I", *d) for d in dirs)
+    out += struct.pack("<i", len(entries)) + b"".join(struct.pack("<3I", *e) for e in entries)
+    return out + struct.pack("<i", len(strings)) + b"".join(fstring(t) for t in strings)
 
 
 CTL_MAGIC = bytes.fromhex("34127698")
