@@ -1516,7 +1516,8 @@ static RawInit g_raw_init[RAW_INIT_MAX];
 static uint32_t g_raw_init_stamp;
 static uint64_t g_raw_init_done, g_raw_init_bytes, g_raw_init_again, g_raw_init_flushed,
     g_raw_init_rewritten, g_raw_init_overlaps, g_raw_init_grown, g_raw_taken,
-    g_raw_init_noted_flush, g_raw_init_big_logged, g_raw_init_again_rewritten;
+    g_raw_init_noted_flush, g_raw_init_big_logged, g_raw_init_again_rewritten,
+    g_raw_init_zero_lead;
 
 static RawTex g_raw[RAW_MAX];
 static uint32_t g_raw_n;
@@ -1577,6 +1578,32 @@ static uint64_t raw_sig(const uint8_t *p, uint64_t n)
 }
 
 static bool page_mapped(const void *p);
+
+static bool storage_has_data(const uint8_t *p, uint64_t n)
+{
+    if (pkg_sig(p, n)) {
+        return true;
+    }
+    uint64_t a = (uint64_t)(uintptr_t)p;
+    for (uint64_t o = 0; o < n;) {
+        uint64_t stop = ((a + o) | (O2N_GB_CHUNK - 1)) + 1 - a;
+        stop = stop < n ? stop : n;
+        if (page_mapped(p + o)) {
+            const volatile uint64_t *w = (const volatile uint64_t *)(p + o);
+            for (uint64_t i = 0, k = (stop - o) / 8; i < k; i += 8) {
+                uint64_t any = w[i];
+                for (uint64_t j = 1; j < 8 && i + j < k; j++) {
+                    any |= w[i + j];
+                }
+                if (any) {
+                    return true;
+                }
+            }
+        }
+        o = stop;
+    }
+    return false;
+}
 
 /* raw_sig, but only where every byte it reads is mapped: false (and nothing
    read) if a sample lies in memory never mapped or given back, which a read
@@ -1816,7 +1843,8 @@ static void raw_init(const NvnTex *t, uint64_t skip)
         return;
     }
     uint64_t kn = n - skip;
-    if (!pkg_sig(s + skip, kn < PKG_SAMPLE ? kn : PKG_SAMPLE)) {
+    bool lead = pkg_sig(s + skip, kn < PKG_SAMPLE ? kn : PKG_SAMPLE) != 0;
+    if (!lead && !storage_has_data(s + skip, kn)) {
         return; /* empty: the game fills it later, a flush converts it */
     }
     uint64_t cpu = (uint64_t)(uintptr_t)s, room = p->size - (uint64_t)t->off;
@@ -1850,6 +1878,7 @@ static void raw_init(const NvnTex *t, uint64_t skip)
         dcache_flush(s + from, n - from);
         g_raw_init_done++;
         g_raw_init_bytes += n - from;
+        g_raw_init_zero_lead += !lead;
         g_raw_init_grown += covered != 0;
     }
     raw_mark(s + skip, kn, &mark);
@@ -2066,7 +2095,7 @@ static void raw_summary(bool final)
     uint64_t idone = g_raw_init_done, ibytes = g_raw_init_bytes, iagain = g_raw_init_again,
              iflushed = g_raw_init_flushed, irewritten = g_raw_init_rewritten,
              ioverlaps = g_raw_init_overlaps, igrown = g_raw_init_grown, taken = g_raw_taken,
-             noted = g_raw_init_noted_flush;
+             noted = g_raw_init_noted_flush, izero = g_raw_init_zero_lead;
     uint32_t left = g_raw_n;
     show = show || (!final && idone + iagain != g_raw_init_logged);
     g_raw_logged = done;
@@ -2086,6 +2115,11 @@ static void raw_summary(bool final)
                  (unsigned long)idone, (unsigned long)(ibytes >> 20), (unsigned long)igrown,
                  (unsigned long)iagain, (unsigned long)taken, (unsigned long)ioverlaps,
                  (unsigned long)iflushed, (unsigned long)irewritten, (unsigned long)noted);
+        if (izero) {
+            O2N_INFO("NVN: tiled CPU data at init: %lu of the textures converted had only zeros "
+                     "in their first %u bytes (data further on)",
+                     (unsigned long)izero, PKG_SAMPLE);
+        }
     }
 }
 
@@ -4164,6 +4198,14 @@ static bool half_raw_seen(const NvnPool *p, uint64_t off, uint64_t n)
     return seen;
 }
 
+uint32_t g_nvn_half_kept[NVN_HALF_KEPT_COUNT];
+
+static uint64_t half_kept(uint32_t why)
+{
+    __atomic_add_fetch(&g_nvn_half_kept[why], 1, __ATOMIC_RELAXED);
+    return 0;
+}
+
 static uint64_t tex_half(const NvnTex *t)
 {
     uint8_t test = __atomic_load_n(&g_nvn_half_test, __ATOMIC_ACQUIRE);
@@ -4171,14 +4213,19 @@ static uint64_t tex_half(const NvnTex *t)
     O2nHalf h;
     DkImageLayout l;
     if ((test != 3 && (test != 1 || !g_tex_half)) || !p || p->magic != NVN_POOL_MAGIC ||
-        !p->mem || t->off < 0 || (t->off & 511) || !o2n_nvn_half_pick(t, p->flags, &h) ||
-        !o2n_nvn_layout(t, &l)) {
+        !p->mem || !o2n_nvn_half_pick(t, p->flags, &h)) {
         return 0;
     }
+    if (t->off < 0 || (t->off & 511) || !o2n_nvn_layout(t, &l)) {
+        return half_kept(NVN_HALF_KEPT_LAYOUT);
+    }
     uint64_t off = (uint64_t)t->off, n = dkImageLayoutGetSize(&l);
-    if (n != o2n_half_src_bytes(&h) || off + n > p->size || o2n_nvn_pool_cpu_cached(p->flags) ||
+    if (n != o2n_half_src_bytes(&h) || off + n > p->size) {
+        return half_kept(NVN_HALF_KEPT_LAYOUT);
+    }
+    if (o2n_nvn_pool_cpu_cached(p->flags) ||
         ((p->flags & NVN_POOL_CPU_CACHED) && __atomic_load_n(&g_cached_left, __ATOMIC_RELAXED))) {
-        return 0;
+        return half_kept(NVN_HALF_KEPT_CACHED);
     }
     const uint8_t *s = p->mem + off;
     uint64_t a = (uint64_t)(uintptr_t)s;
@@ -4186,20 +4233,26 @@ static uint64_t tex_half(const NvnTex *t)
         const O2nCommit *c = &g_o2n_commit;
         uint64_t chunk = o2n_commit_inside(c, a) ? 1ull << c->shift : O2N_GB_CHUNK;
         if (!o2n_nvn_may_drop(a) || o2n_half_whole(a, n, chunk) < n / 2) {
-            return 0;
+            return half_kept(NVN_HALF_KEPT_DROP);
         }
     }
     for (uint64_t o = 0; o < n; o += O2N_GB_CHUNK) {
         if (!page_mapped(s + o)) {
-            return 0;
+            return half_kept(NVN_HALF_KEPT_UNMAPPED);
         }
     }
-    if (!page_mapped(s + n - 1) || !pkg_sig(s, n) || half_raw_seen(p, off, n)) {
-        return 0;
+    if (!page_mapped(s + n - 1)) {
+        return half_kept(NVN_HALF_KEPT_UNMAPPED);
+    }
+    if (!storage_has_data(s, n)) {
+        return half_kept(NVN_HALF_KEPT_EMPTY);
+    }
+    if (half_raw_seen(p, off, n)) {
+        return half_kept(NVN_HALF_KEPT_RAW);
     }
     NvnCall c = {.op = NC_TEX_HALF, .a = {0, o2n_half_dst_bytes(&h)}};
     if (rpc(&c) != 0 || !c.a[1] || !c.a[2]) {
-        return 0;
+        return half_kept(NVN_HALF_KEPT_BLOCK);
     }
     uint64_t t0 = armGetSystemTick();
     o2n_half_fill(s, (uint8_t *)(uintptr_t)c.a[2], &h);

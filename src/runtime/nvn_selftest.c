@@ -1238,6 +1238,7 @@ out:
 #define HALF_PUT 512u
 #define HALF_PUT_W 64u
 #define HALF_PUT_WORD 0xFF4080C0u
+#define HALF_CLEAR 0x2000u
 
 static uint32_t half_word(uint32_t x, uint32_t y)
 {
@@ -1250,22 +1251,31 @@ static uint32_t half_word(uint32_t x, uint32_t y)
     return v;
 }
 
+static uint64_t half_at(uint32_t x, uint32_t y)
+{
+    uint64_t o = o2n_bl_offset(x * 4, y, HALF_W * 4, 4);
+    return (o & ~0x60ull) | (o & 0x20ull) << 1 | (o & 0x40ull) >> 1;
+}
+
+static uint32_t half_texel(uint32_t x, uint32_t y)
+{
+    return half_at(x, y) < HALF_CLEAR ? 0 : half_word(x, y);
+}
+
 static void half_src(uint8_t *s)
 {
     for (uint32_t y = 0; y < HALF_W; y++) {
         for (uint32_t x = 0; x < HALF_W; x++) {
-            uint64_t o = o2n_bl_offset(x * 4, y, HALF_W * 4, 4);
-            o = (o & ~0x60ull) | (o & 0x20ull) << 1 | (o & 0x40ull) >> 1;
-            uint32_t w = half_word(x, y);
-            memcpy(s + o, &w, 4);
+            uint32_t w = half_texel(x, y);
+            memcpy(s + half_at(x, y), &w, 4);
         }
     }
 }
 
 static void half_want(uint32_t x, uint32_t y, uint8_t *out)
 {
-    uint32_t w[4] = {half_word(2 * x, 2 * y), half_word(2 * x + 1, 2 * y),
-                     half_word(2 * x, 2 * y + 1), half_word(2 * x + 1, 2 * y + 1)};
+    uint32_t w[4] = {half_texel(2 * x, 2 * y), half_texel(2 * x + 1, 2 * y),
+                     half_texel(2 * x, 2 * y + 1), half_texel(2 * x + 1, 2 * y + 1)};
     o2n_half_texel((const uint8_t *)&w[0], (const uint8_t *)&w[1], (const uint8_t *)&w[2],
                    (const uint8_t *)&w[3], true, out);
 }
@@ -1394,7 +1404,7 @@ static bool half_test(void *dev, void *queue, void *sync, const char **step, uin
         goto out;
     }
 
-    *step = "a 2048x2048 texture kept at half size";
+    *step = "a 2048x2048 texture kept at half size, its first 8 KiB zero";
     nvnTextureBuilderSetDefaults(&texb);
     nvnTextureBuilderSetDevice(&texb, dev);
     nvnTextureBuilderSetFormat(&texb, 0x9C);
@@ -3136,8 +3146,8 @@ static bool run(uint32_t *pixel)
         __atomic_store_n(&g_nvn_half_test, hok ? 1 : 2, __ATOMIC_RELEASE);
         if (hok) {
             O2N_INFO("NVN self-test: textures kept at half size work (texture_half_unmipped: a "
-                     "2048x2048 texture of Switch 2 tiled data reads as its 2x2 averages at "
-                     "1024x1024; %s)",
+                     "2048x2048 texture of Switch 2 tiled data, its first 8 KiB zero, reads as its "
+                     "2x2 averages at 1024x1024; %s)",
                      hstep);
         } else {
             O2N_ERR("NVN self-test: textures kept at half size FAILED at \"%s\" (0x%08x); "

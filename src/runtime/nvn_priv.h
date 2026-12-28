@@ -1497,6 +1497,17 @@ bool o2n_nvn_texture_half(void);
 extern uint8_t g_nvn_half_test, g_nvn_half_copies;
 extern uint32_t g_nvn_half_written;
 extern uint64_t g_nvn_half_ticks;
+enum {
+    NVN_HALF_KEPT_LAYOUT,
+    NVN_HALF_KEPT_CACHED,
+    NVN_HALF_KEPT_DROP,
+    NVN_HALF_KEPT_UNMAPPED,
+    NVN_HALF_KEPT_EMPTY,
+    NVN_HALF_KEPT_RAW,
+    NVN_HALF_KEPT_BLOCK,
+    NVN_HALF_KEPT_COUNT
+};
+extern uint32_t g_nvn_half_kept[NVN_HALF_KEPT_COUNT];
 bool o2n_nvn_half_pick(const NvnTex *t, uint32_t pool_flags, O2nHalf *p);
 void o2n_nvn_half_tex(const NvnTex *t, const O2nHalf *p, NvnTex *half);
 /* Block size in pixels of an NVN format: 1x1 unless block-compressed. */

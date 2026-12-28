@@ -5652,10 +5652,15 @@ static uint64_t half_out(const HalfSeen *e)
 static void half_log(void)
 {
     static uint64_t last_tex, last_back;
-    static uint32_t last_written;
+    static uint32_t last_written, last_kept;
     static bool told;
     uint64_t n = __atomic_load_n(&g_half_tex, __ATOMIC_RELAXED);
-    if (!n) {
+    uint32_t kept[NVN_HALF_KEPT_COUNT], kept_all = 0;
+    for (uint32_t i = 0; i < NVN_HALF_KEPT_COUNT; i++) {
+        kept[i] = __atomic_load_n(&g_nvn_half_kept[i], __ATOMIC_RELAXED);
+        kept_all += kept[i];
+    }
+    if (!n && !kept_all) {
         return;
     }
     uint32_t first = 0;
@@ -5683,12 +5688,14 @@ static void half_log(void)
                  first, (unsigned long)(first_back >> 10));
     }
     uint32_t written = __atomic_load_n(&g_nvn_half_written, __ATOMIC_RELAXED);
-    if (n == last_tex && g_half_back == last_back && written == last_written) {
+    if (n == last_tex && g_half_back == last_back && written == last_written &&
+        kept_all == last_kept) {
         return;
     }
     last_tex = n;
     last_back = g_half_back;
     last_written = written;
+    last_kept = kept_all;
     O2N_INFO("memory: %lu textures kept at half size (texture_half_unmipped): %lu MiB of storage, "
              "%lu MiB of it given back, %lu MiB of half images made on the CPU in %lu ms; %u "
              "writes or targets after the give-back, %u copies skipped, %u textures with %lu "
@@ -5701,6 +5708,15 @@ static void half_log(void)
                              1000000),
              written, __atomic_load_n(&g_half_skipped, __ATOMIC_RELAXED), g_half_touched,
              (unsigned long)(g_half_back >> 20));
+    if (kept_all) {
+        O2N_INFO("memory: %u textures that could be kept at half size kept their full size "
+                 "(texture_half_unmipped): %u by their layout, %u in a pool cached for the CPU, "
+                 "%u whose storage cannot be given back, %u not mapped whole, %u with no data "
+                 "yet, %u converted before, %u for no memory",
+                 kept_all, kept[NVN_HALF_KEPT_LAYOUT], kept[NVN_HALF_KEPT_CACHED],
+                 kept[NVN_HALF_KEPT_DROP], kept[NVN_HALF_KEPT_UNMAPPED], kept[NVN_HALF_KEPT_EMPTY],
+                 kept[NVN_HALF_KEPT_RAW], kept[NVN_HALF_KEPT_BLOCK]);
+    }
 }
 
 static uint32_t pool_block(uint32_t slot, bool destroy)

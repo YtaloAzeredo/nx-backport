@@ -191,8 +191,15 @@ O `CHANGELOG.md` é o histórico do Ounce2NX até a 0.1.6, mantido como está.
   durante o carregamento e mais cedo com pouca memória
   (`gc.PerformGCWhileAsyncLoading`, `gc.LowMemory.MemoryThresholdMB`,
   `gc.LowMemory.TimeBetweenPurgingPendingKillObjects`,
-  `gc.TimeBetweenPurgingPendingKillObjects`). Testes em
-  `tests/test_cvarpack.py`, com um pak montado no próprio teste.
+  `gc.TimeBetweenPurgingPendingKillObjects`). Na carga da partida, a thread
+  de IO do UE lê pacotes muito à frente do carregador (1,2 GB de buffers
+  esperando no fim da rodada 11): uma alocação sem memória passa a esperar
+  até 60 s em vez de 200 ms antes de abortar
+  (`nn.memory.MaxCommitIterations`, `nn.memory.CommitIterationSleepTime`),
+  as leituras terminam na ordem em que o carregador pediu
+  (`s.IoDispatcherSortRequestsByOffset = 0`), e o pool de streaming de
+  texturas cai para 128 MiB. Testes em `tests/test_cvarpack.py`, com um pak
+  montado no próprio teste.
 - **Runtime, lista de shaders faltando:** no original, o
   `shaders-missing.txt` só era aberto (e esvaziado) quando o primeiro shader
   faltava, então uma rodada sem faltas deixava a lista de uma rodada
@@ -213,6 +220,18 @@ O `CHANGELOG.md` é o histórico do Ounce2NX até a 0.1.6, mantido como está.
   execução. O log de memória e o censo de texturas mostram quantas
   texturas foram reduzidas e quantos MiB voltaram. O perfil do Orbitals
   liga a chave: no menu, 18 texturas assim somam 304 MiB.
+- **Runtime, texturas que começam com zeros:** no original, uma textura
+  cujos primeiros 4 KiB de armazenamento eram zero contava como vazia no
+  `nvnTextureInitialize`: não era convertida do tiling do Switch 2 ali e
+  ficava à espera de um flush, que um jogo como o Orbitals nunca faz (atlas
+  de interface com o canto transparente ficavam com blocos de 32 bytes
+  trocados). Agora, com esses 4 KiB zerados, o resto do armazenamento é
+  lido, só onde está mapeado, antes de dar a textura por vazia
+  (`storage_has_data` em `src/runtime/nvn.c`, usada por `raw_init` e por
+  `tex_half`). O log conta essas conversões, e o `texture_half_unmipped`
+  passa a dizer por que uma textura elegível ficou no tamanho cheio. O
+  autoteste das texturas pela metade usa uma textura com os primeiros 8 KiB
+  zerados.
 - **Runtime, dump de draws (`drawdump.txt`):** o dump passa a levar os
   storage buffers que um shader acha por descritores num uniform buffer
   (tipo de memória 9, `DD_MEM_SSBO_DESC`, até 256 KiB cada, com a binding
