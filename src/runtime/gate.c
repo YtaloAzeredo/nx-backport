@@ -1494,21 +1494,38 @@ static void map_sites_report(void)
     uint32_t top[MAP_SITES_SHOWN];
     uint32_t n = o2n_mapsite_top(t, top, MAP_SITES_SHOWN);
     O2N_INFO("game memory by caller: %lu MiB mapped in all (unmaps not taken off) from %lu call "
-             "chains, and %lu MiB in %lu maps from chains past the table's %u; the largest %u "
-             "follow",
-             (unsigned long)(bytes >> 20), (unsigned long)chains,
+             "chains told apart by their first %u frames; %lu times a new chain took the place "
+             "of the smallest in the table's %u, and %lu MiB in %lu maps went uncounted by chain "
+             "while another took one; the largest %u follow (frames past #%u are the first "
+             "chain's)",
+             (unsigned long)(bytes >> 20), (unsigned long)chains, O2N_MAPSITE_KEY_DEPTH,
+             (unsigned long)__atomic_load_n(&t->evictions, __ATOMIC_RELAXED), O2N_MAPSITE_SLOTS,
              (unsigned long)(__atomic_load_n(&t->other_bytes, __ATOMIC_RELAXED) >> 20),
-             (unsigned long)__atomic_load_n(&t->other_maps, __ATOMIC_RELAXED),
-             O2N_MAPSITE_SLOTS, n);
+             (unsigned long)__atomic_load_n(&t->other_maps, __ATOMIC_RELAXED), n,
+             O2N_MAPSITE_KEY_DEPTH - 1);
     for (uint32_t k = 0; k < n; k++) {
         const O2nMapSite *s = &t->slot[top[k]];
+        uint64_t key = __atomic_load_n(&s->key, __ATOMIC_ACQUIRE);
+        uint32_t depth = s->depth < O2N_MAPSITE_DEPTH ? s->depth : O2N_MAPSITE_DEPTH;
+        uint64_t at[O2N_MAPSITE_DEPTH];
+        for (uint32_t j = 0; j < depth; j++) {
+            at[j] = s->at[j];
+        }
+        if (!__atomic_load_n(&s->ready, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&s->key, __ATOMIC_ACQUIRE) != key) {
+            continue;
+        }
         char line[O2N_LOG_LONG_MAX - 64];
-        o2n_snprintf(line, sizeof(line), "game memory by caller %u: %lu KiB in %lu maps:", k + 1,
-                     (unsigned long)(__atomic_load_n(&s->bytes, __ATOMIC_RELAXED) >> 10),
-                     (unsigned long)__atomic_load_n(&s->maps, __ATOMIC_RELAXED));
-        for (uint32_t j = 0; j < s->depth; j++) {
+        o2n_snprintf(line, sizeof(line),
+                     "game memory by caller %u: %lu KiB in %lu maps (up to %lu KiB in %lu of "
+                     "them chains it took the place of):",
+                     k + 1, (unsigned long)(__atomic_load_n(&s->bytes, __ATOMIC_RELAXED) >> 10),
+                     (unsigned long)__atomic_load_n(&s->maps, __ATOMIC_RELAXED),
+                     (unsigned long)(__atomic_load_n(&s->err_bytes, __ATOMIC_RELAXED) >> 10),
+                     (unsigned long)__atomic_load_n(&s->err_maps, __ATOMIC_RELAXED));
+        for (uint32_t j = 0; j < depth; j++) {
             char where[48], item[64];
-            o2n_gate_describe(s->at[j], where, sizeof(where));
+            o2n_gate_describe(at[j], where, sizeof(where));
             o2n_snprintf(item, sizeof(item), " #%u %s", j, where);
             if (o2n_strlcat(line, item, sizeof(line)) >= sizeof(line)) {
                 break;

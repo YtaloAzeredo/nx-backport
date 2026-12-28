@@ -10,7 +10,7 @@ Everything from the title's start to the game's stop.
 | `layout.c` | Arena layout: modules in load order, each with its patch area right below it |
 | `loader.c` | Own process handle, heap sizing, permissions, unmapping |
 | `gate.c`, `gate_asm.s` | SVC gate: trampoline, dispatcher, real-SVC table, game entry |
-| `mapsite.c`, `mapsite_selftest.c` | The game's own memory maps summed by the call chain that asked for them, and their boot self-test |
+| `mapsite.c`, `mapsite_selftest.c` | The game's own memory maps summed by the call chain that asked for them (keyed on its first 8 frames; a full table gives its smallest chain's place to a new one), and their boot self-test |
 | `ipc.c`, `iface.c` | Service trace, Switch 2 command handling, local objects and their tables |
 | `s2only.c` | Hooks for Switch 2-only SDK features (no guest, no sensor, no GameChat, no hardware Opus manager) |
 | `s2audio.c`, `s2audio_selftest.c` | `nn::audio` output streams played through the SDK's AudioOut (Switch 1 audout), and their boot self-test |

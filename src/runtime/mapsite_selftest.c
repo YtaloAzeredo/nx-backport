@@ -53,8 +53,9 @@ static int run(O2nMapSites *t, char *err, size_t errsz)
     }
     if (o2n_mapsite_key(a, 20) != o2n_mapsite_key(b, 20) ||
         o2n_mapsite_key(a, 20) == o2n_mapsite_key(c, 20) ||
-        o2n_mapsite_key(a, 20) == o2n_mapsite_key(a, 10)) {
-        return fail(err, errsz, "the key does not follow the first 16 frames and the depth");
+        o2n_mapsite_key(a, 20) == o2n_mapsite_key(a, O2N_MAPSITE_KEY_DEPTH - 2) ||
+        o2n_mapsite_key(a, 20) != o2n_mapsite_key(a, O2N_MAPSITE_KEY_DEPTH + 2)) {
+        return fail(err, errsz, "the key does not follow the first frames and the depth");
     }
     o2n_mapsite_add(t, a, 20, 0x10000);
     o2n_mapsite_add(t, a, 20, 0x30000);
@@ -93,13 +94,31 @@ static int run(O2nMapSites *t, char *err, size_t errsz)
         sum += t->slot[i].bytes;
         maps += t->slot[i].maps;
     }
-    if (used(t) != O2N_MAPSITE_SLOTS || t->other_maps < 40 || sum != total ||
-        maps != 5 + O2N_MAPSITE_SLOTS + 40) {
-        return fail(err, errsz, "a full table loses bytes instead of counting them apart");
+    if (used(t) != O2N_MAPSITE_SLOTS || sum != total || maps != 5 + O2N_MAPSITE_SLOTS + 40) {
+        return fail(err, errsz, "a full table loses bytes");
+    }
+    if (t->evictions != 40 + 3 || !find(t, c, 20) || find(t, c, 20)->err_bytes != 0) {
+        return fail(err, errsz, "a full table does not take the place of its smallest chains");
     }
     o2n_mapsite_add(t, a, 20, 0x1000);
     if (s->bytes != 0x46000) {
         return fail(err, errsz, "a full table does not keep adding to a chain it has");
+    }
+    uint64_t h[32];
+    chain(h, 32, 7);
+    for (uint32_t i = 0; i < 100; i++) {
+        uint64_t d[8];
+        chain(d, 8, 1000 + i);
+        o2n_mapsite_add(t, d, 8, 0x1000);
+        if (i % 10 == 0) {
+            o2n_mapsite_add(t, h, 12, 0x10000);
+        }
+    }
+    const O2nMapSite *sh = find(t, h, 12);
+    if (o2n_mapsite_top(t, top, 3) != 3 || &t->slot[top[0]] != sd || &t->slot[top[1]] != sh ||
+        sh->bytes != 0xa1000 || sh->err_bytes != 0x1000 || sh->maps != 11 || sh->err_maps != 1) {
+        return fail(err, errsz, "a chain that grows after the table filled is not kept with "
+                                "what it may hold of others");
     }
     return 0;
 }
@@ -113,8 +132,8 @@ int o2n_mapsite_selftest(char *err, size_t errsz)
     int rc = run(t, err, errsz);
     free(t);
     if (rc == 0) {
-        O2N_INFO("selftest: game memory by caller: chains, depth cut, top list and a full "
-                 "table ok");
+        O2N_INFO("selftest: game memory by caller: chains, depth cut, top list, a full table "
+                 "and its smallest chains given up ok");
     }
     return rc;
 }

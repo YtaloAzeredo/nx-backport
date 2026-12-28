@@ -75,6 +75,16 @@ O `CHANGELOG.md` é o histórico do Ounce2NX até a 0.1.6, mantido como está.
   `vm_stat`; antes ficava sem limite. Com menos de 2 GiB livres, o limite dos
   compiles virava negativo, ou seja, nenhum limite; agora roda um compile por
   vez (`compile_budget`).
+- **`tools/shaders/o2n_shbuild.py`, entrada dos geometry shaders:** no
+  original, um geometry shader que não é pass-through era traduzido como se
+  recebesse pontos. O código do Switch 2 lê do hardware quantos vértices a
+  primitiva tem, e a tradução trocava esse número por 1. Assim, todo vértice
+  depois do primeiro ficava fora do alcance, e os triângulos saíam
+  degenerados. Agora todo job de geometry shader leva `gs_input`
+  `triangles`, a primitiva que os jogos UE5 mandam a esses shaders (uma
+  primitiva de ponto ou linha só lê vértices que existem). Um shader já
+  traduzido com outra entrada é traduzido de novo (`gs_fields` e
+  `gs_stale`, teste em `tests/test_shbuild_gs.py`).
 - **`tools/shaders/o2n_shextract.py`:** lê os shaders dos contêineres IoStore
   da Unreal Engine 5 (`.utoc` com `.ucas`) pelo `tools/shaders/o2n_iostore.py`,
   novo, e para antes de começar quando falta o `external/bin/ooz`. O `.ucas`
@@ -142,11 +152,18 @@ O `CHANGELOG.md` é o histórico do Ounce2NX até a 0.1.6, mantido como está.
   `src/runtime/nvn_scratch_selftest.c`).
 - **Runtime, memória do jogo por chamador:** o original contava os
   `MapPhysicalMemory` do jogo só no total. Agora cada mapeamento soma seus
-  bytes à cadeia de chamadas que o pediu (até 24 quadros, a chave pelos 16
-  primeiros, 512 cadeias), e o status final lista as 32 que mais mapearam
-  (`src/runtime/mapsite.c`, chamado em `src/runtime/gate.c`, autoteste de
-  boot em `src/runtime/mapsite_selftest.c`). As pilhas do log passam de 12
-  para 24 quadros.
+  bytes à cadeia de chamadas que o pediu, e o status final lista as 32 que
+  mais mapearam (`src/runtime/mapsite.c`, chamado em `src/runtime/gate.c`,
+  autoteste de boot em `src/runtime/mapsite_selftest.c`). Cada cadeia guarda
+  até 24 quadros, e a chave usa os 8 primeiros. A tabela tem 512 cadeias;
+  cheia, a cadeia nova toma o lugar da menor e herda os bytes dela. Cada
+  linha diz até quanto pode ser dessas cadeias trocadas. As pilhas do log
+  passam de 12 para 24 quadros.
+- **Runtime, memória dos pools:** o censo de texturas e buffers por pool só
+  aparecia no log de jogos com memória preguiçosa. Agora a lista das maiores
+  texturas vem com o total de todos os pools (texturas e buffers vivos,
+  feitos e liberados) e com o tamanho dos pools NVN vivos por tipo
+  (`census_all_log` em `src/runtime/nvn_dk.c`).
 - **Docs:** sem as partes do app desktop, do AppImage, das releases e do
   WSL2, com os requisitos do macOS. Os docs herdados continuam em inglês.
 - **Novos:** `README.md`, `CLAUDE.md` e este arquivo, em pt-BR;

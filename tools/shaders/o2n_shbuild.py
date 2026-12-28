@@ -146,6 +146,7 @@ UAM_CHANGES = os.path.join(ROOT, "tools", "shaders", "uam", "changes.json")
 UAM_STAGE = {"vs": "vert", "ps": "frag", "cs": "comp", "gs": "geom", "hs": "tess_ctrl",
              "ds": "tess_eval"}
 NVN2_STAGE_INDEX = {"vs": 0, "hs": 1, "ds": 2, "gs": 3, "ps": 4}
+GS_INPUT = "triangles"
 NVN2_STAGE_BANK = 25
 PRECISE = re.compile(r"\bprecise\s+")
 HOIST_OFF = "QueryHostConditionalHoist"  # the step the second version is built without
@@ -820,6 +821,10 @@ def make_jobs(opts, rows, keys):
         return f.read(nctl)
 
     def gs_fields(job, ctl):
+        if job["stage"] == "gs":
+            job["gs_input"] = GS_INPUT
+        else:
+            job.pop("gs_input", None)
         if job["stage"] == "gs" and len(ctl) > 0x5a and ctl[0x5a]:
             job["gs_viewport_relative"] = True
         else:
@@ -1181,7 +1186,8 @@ def gs_stale(opts, jobs):
         except (OSError, ValueError):
             continue
         if bool(r.get("gs_viewport_relative")) != bool(j.get("gs_viewport_relative")) or \
-                r.get("gs_attributes") != j.get("gs_attributes"):
+                r.get("gs_attributes") != j.get("gs_attributes") or \
+                r.get("gs_input") != j.get("gs_input"):
             out.append(j)
     return out
 
@@ -1794,8 +1800,8 @@ def main():
     pack_all_glsl(opts, [j["key"] for j in jobs])  # plain GLSL of older runs
     stale = gs_stale(opts, [j for j in jobs if j["key"] not in fails])
     if stale:
-        print("o2n_shbuild: %d geometry shader(s) translated again with their new layer or "
-              "attribute fields" % len(stale), flush=True)
+        print("o2n_shbuild: %d geometry shader(s) translated again with their new input, "
+              "layer or attribute fields" % len(stale), flush=True)
         translate(opts, stale, fails)
         redo.update(j["key"] for j in stale)
     again, img_notes = image_formats(opts, jobs)

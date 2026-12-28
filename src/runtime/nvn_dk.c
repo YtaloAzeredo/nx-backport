@@ -5667,11 +5667,80 @@ static void cut_log(void)
              __atomic_load_n(&g_cut_refused, __ATOMIC_RELAXED), g_cut_over);
 }
 
+static void census_all_log(void)
+{
+    static uint64_t last;
+    NvnCensus a = {0};
+    for (uint32_t i = 0; i < NVN_CENSUS_POOLS; i++) {
+        const NvnCensus *k = &g_nvn_census[i];
+        a.tex += k->tex;
+        a.tex_bytes += k->tex_bytes;
+        a.tex_mipped_bytes += k->tex_mipped_bytes;
+        a.tex_compressible_bytes += k->tex_compressible_bytes;
+        for (uint32_t j = 0; j < NVN_CENSUS_SIDES; j++) {
+            a.side_bytes[j] += k->side_bytes[j];
+        }
+        a.tex_freed += __atomic_load_n(&k->tex_freed, __ATOMIC_RELAXED);
+        a.tex_freed_bytes += __atomic_load_n(&k->tex_freed_bytes, __ATOMIC_RELAXED);
+        a.buf += __atomic_load_n(&k->buf, __ATOMIC_RELAXED);
+        a.buf_bytes += __atomic_load_n(&k->buf_bytes, __ATOMIC_RELAXED);
+        a.buf_freed += __atomic_load_n(&k->buf_freed, __ATOMIC_RELAXED);
+        a.buf_freed_bytes += __atomic_load_n(&k->buf_freed_bytes, __ATOMIC_RELAXED);
+    }
+    uint64_t pools = 0, plain = 0, gpu_only = 0, code = 0, physical = 0, virt = 0;
+    for (uint32_t s = 1, ptop = nvn_pools_top(); s <= ptop; s++) {
+        const NvnPoolHost *h = &g_nvn.pools[s - 1];
+        if (!__atomic_load_n(&h->used, __ATOMIC_ACQUIRE)) {
+            continue;
+        }
+        pools++;
+        uint64_t n = h->size;
+        if (h->flags & NVN_POOL_VIRTUAL) {
+            virt += n;
+        } else if (h->flags & NVN_POOL_PHYSICAL) {
+            physical += n;
+        } else if (h->flags & NVN_POOL_SHADER_CODE) {
+            code += n;
+        } else if (h->flags & NVN_POOL_CPU_NO_ACCESS) {
+            gpu_only += n;
+        } else {
+            plain += n;
+        }
+    }
+    uint64_t seen = a.tex + a.tex_freed + a.buf + a.buf_freed + pools +
+                    ((plain + gpu_only + code + physical + virt) >> 20);
+    if (seen == last) {
+        return;
+    }
+    last = seen;
+    O2N_INFO("memory: %lu live NVN pools: %lu MiB with CPU access, %lu GPU only, %lu shader code, "
+             "%lu physical, %lu virtual (no memory of their own)",
+             (unsigned long)pools, (unsigned long)(plain >> 20), (unsigned long)(gpu_only >> 20),
+             (unsigned long)(code >> 20), (unsigned long)(physical >> 20),
+             (unsigned long)(virt >> 20));
+    O2N_INFO("memory: all pools: textures %lu of %lu live, %lu MiB live (%lu made, %lu freed); "
+             "made mipped %lu, compressible %lu, by largest side <=256 %lu, 512 %lu, 1K %lu, "
+             "2K %lu, 4K %lu, more %lu (MiB); buffers %lu of %lu live, %lu MiB live (%lu made, "
+             "%lu freed)",
+             (unsigned long)(a.tex - a.tex_freed), (unsigned long)a.tex,
+             (unsigned long)((a.tex_bytes - a.tex_freed_bytes) >> 20),
+             (unsigned long)(a.tex_bytes >> 20), (unsigned long)(a.tex_freed_bytes >> 20),
+             (unsigned long)(a.tex_mipped_bytes >> 20),
+             (unsigned long)(a.tex_compressible_bytes >> 20),
+             (unsigned long)(a.side_bytes[0] >> 20), (unsigned long)(a.side_bytes[1] >> 20),
+             (unsigned long)(a.side_bytes[2] >> 20), (unsigned long)(a.side_bytes[3] >> 20),
+             (unsigned long)(a.side_bytes[4] >> 20), (unsigned long)(a.side_bytes[5] >> 20),
+             (unsigned long)(a.buf - a.buf_freed), (unsigned long)a.buf,
+             (unsigned long)((a.buf_bytes - a.buf_freed_bytes) >> 20),
+             (unsigned long)(a.buf_bytes >> 20), (unsigned long)(a.buf_freed_bytes >> 20));
+}
+
 static void top_log(void)
 {
     gb_status();
     cut_log();
     nv_mem_log();
+    census_all_log();
     static uint32_t logged = ~0u;
     if (logged == g_top_changes || !g_top_n) {
         return;
