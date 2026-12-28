@@ -87,8 +87,8 @@ DK_STAGE = {"vs": 0, "hs": 1, "ds": 2, "gs": 3, "ps": 4, "cs": 5}
 MAX_TEX, MAX_IMG, MAX_BUF = 32, 8, 16
 TEX_FROM_IMAGE = 0x80  # include/o2n/nvn_pack.h O2N_PACK_TEX_FROM_IMAGE
 PACK_GS_PASSTHROUGH = 0x01  # O2N_PACK_GS_PASSTHROUGH (entry flags)
-PACK_ATTR_REMAP = 0x02  # O2N_PACK_ATTR_REMAP: pairs {attribute, location}, count in byte 7
-ATTR_REMAP_FROM, ATTR_REMAP_TO = 32, 16  # attributes 16..31 read at locations 0..15
+PACK_ATTR_REMAP = 0x02
+ATTR_REMAP_FROM, ATTR_REMAP_TO = 32, 16
 # src/runtime/nvn_dk.c: the first queue's scratch per warp is the largest
 # graphics need in the pack (O2nPackHeader.gfx_scratch, include/o2n/nvn_pack.h),
 # aligned, at least the other queues' and at most QUEUE_SCRATCH_CEIL; a compute
@@ -224,8 +224,6 @@ def scratch_of(dksh):
 
 
 def attr_remap(meta):
-    """The vertex shader's [(attribute, location)] (o2n_shbuild.py
-    remap_attrs); ValueError for pairs the runtime cannot bind."""
     pairs = [tuple(p) for p in meta.get("attr_remap", [])]
     froms, tos = [a for a, _ in pairs], [b for _, b in pairs]
     if pairs and (meta["stage"] != "vs" or len(set(froms)) != len(froms) or
@@ -237,7 +235,6 @@ def attr_remap(meta):
 
 
 def entry_head(blob):
-    """The length of a pack entry before its DKSH module."""
     ncb, ntx, nim, nsb, flags, nc2, nremap = struct.unpack_from("<7B", blob, 1)
     n = 8 + 2 * (ncb + ntx + nim + nsb) + 6 * nc2
     n += 2 * nremap if flags & PACK_ATTR_REMAP else 0

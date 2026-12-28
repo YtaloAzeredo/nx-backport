@@ -162,6 +162,9 @@ O `CHANGELOG.md` é o histórico do Ounce2NX até a 0.1.6, mantido como está.
   guarda qual cadeia o mapeou, então um `UnmapPhysicalMemory` sai da cadeia
   dona, e cada linha diz quanto dela ainda está mapeado, quanto saiu e o
   maior mapeamento dela; o que não é de cadeia nenhuma aparece no total.
+  As 8 maiores também saem a cada 12 status com mudança e em todo relatório
+  de travamento (`o2n_gate_map_sites_report`), para uma rodada fechada à mão
+  ainda mostrar quem ocupa a memória.
 - **Runtime, ordem das leituras:** o original só listava os arquivos lidos
   e as últimas leituras perto de um endereço. Agora o status final também
   lista as últimas 16384 leituras do jogo em ordem, com as leituras
@@ -171,8 +174,53 @@ O `CHANGELOG.md` é o histórico do Ounce2NX até a 0.1.6, mantido como está.
   (0 a 1024, padrão 0, desligada). Com menos memória livre que isso, uma
   leitura de 128 KiB ou mais espera, em passos de 10 ms e até 500 ms, o
   jogo liberar o que já leu. O status diz quantas esperaram e por quanto
-  tempo (`src/runtime/romfs_io.c`, chave em `src/common/config.c`). O
-  perfil do Orbitals usa 192.
+  tempo (`src/runtime/romfs_io.c`, chave em `src/common/config.c`). No
+  Orbitals ela piorou o carregamento: o UE só libera memória depois que as
+  leituras terminam, então cada leitura esperava os 500 ms inteiros. O
+  perfil não usa a chave.
+- **`tools/host/o2n_cvarpack.py`, novo:** muda cvars no ini de perfis de
+  dispositivo de um `.pak` da Unreal Engine 5 (versão 11) e grava só os
+  bytes que mudam como pacote de sobreposição da RomFS (`movies.pack`, no
+  formato de `include/o2n/romfs.h`, escrito pelo `o2n_movies.py`). Os cvars
+  vêm do `cvars.ini` do perfil, com uma seção por perfil de dispositivo. O
+  ini novo vai sem compressão para o lugar de arquivos que o jogo nunca lê
+  (`room`), e o pacote leva três faixas: o ini, a entrada dele no índice do
+  pak e o hash do índice. Sem espaço, a ferramenta para e diz quantos bytes
+  o ini precisa. No Orbitals (`games/orbitals/cvars.ini`), além dos cvars
+  de renderização que o pacote já levava, o jogo passa a coletar lixo
+  durante o carregamento e mais cedo com pouca memória
+  (`gc.PerformGCWhileAsyncLoading`, `gc.LowMemory.MemoryThresholdMB`,
+  `gc.LowMemory.TimeBetweenPurgingPendingKillObjects`,
+  `gc.TimeBetweenPurgingPendingKillObjects`). Testes em
+  `tests/test_cvarpack.py`, com um pak montado no próprio teste.
+- **Runtime, lista de shaders faltando:** no original, o
+  `shaders-missing.txt` só era aberto (e esvaziado) quando o primeiro shader
+  faltava, então uma rodada sem faltas deixava a lista de uma rodada
+  anterior. Agora ele é esvaziado quando o pacote de shaders é aberto
+  (`pack_open` em `src/runtime/nvn_dk.c`).
+- **Runtime, texturas de interface pela metade:** com
+  `texture_half_unmipped = on` no `game.ini` (padrão off), as texturas 2D
+  de cor de um nível, com 8 bits por canal e 2048 pixels ou mais no lado
+  maior, que o jogo preenche num pool de shaders antes de criá-las ficam
+  com metade da resolução. A CPU monta a média 2x2 direto dos dados no
+  tiling do Switch 2, numa imagem do runtime, e a memória do tamanho cheio
+  é devolvida pelo mesmo caminho do `texture_size` (`tex_half` em
+  `src/runtime/nvn.c`; `half_take`, `half_copy` e `chunks_drop` em
+  `src/runtime/nvn_dk.c`; `src/runtime/texhalf.c`). O jogo continua vendo
+  o tamanho original, e as cópias com essas texturas são escaladas. Um
+  autoteste no boot (`half_test` em `src/runtime/nvn_selftest.c`) confere
+  as médias e a devolução e, se falhar, desliga o recurso naquela
+  execução. O log de memória e o censo de texturas mostram quantas
+  texturas foram reduzidas e quantos MiB voltaram. O perfil do Orbitals
+  liga a chave: no menu, 18 texturas assim somam 304 MiB.
+- **Runtime, dump de draws (`drawdump.txt`):** o dump passa a levar os
+  storage buffers que um shader acha por descritores num uniform buffer
+  (tipo de memória 9, `DD_MEM_SSBO_DESC`, até 256 KiB cada, com a binding
+  e o estágio no campo de índice), os 16 primeiros bytes dos streams de
+  vértice de stride 0 e as texturas de fragmento cujo handle vem de um
+  uniform buffer, que agora também são lidas de volta (`dd_desc_sbufs` e
+  `dd_record` em `src/runtime/nvn_dk.c`). No Orbitals, é o que falta para
+  conferir no PC os dados de instância do GPUScene que o fundo do menu lê.
 - **Runtime, texturas por tipo:** a lista das maiores texturas ganhou uma
   linha que soma as vivas por tipo: 2D de um nível que o jogo preenche
   (interface), 2D de um nível que ele renderiza, profundidade, 2D com
@@ -187,8 +235,11 @@ O `CHANGELOG.md` é o histórico do Ounce2NX até a 0.1.6, mantido como está.
   entrada (`O2N_PACK_ATTR_REMAP` em `include/o2n/nvn_pack.h`, escritos por
   `tools/host/o2n_shpack.py`), e o runtime liga o atributo do jogo na
   posição nova enquanto esse shader está ligado (`vattrib_bind` e
-  `vremap_set` em `src/runtime/nvn_dk.c`). Pacotes antigos continuam
-  valendo: o byte usado era sempre 0.
+  `vremap_set` em `src/runtime/nvn_dk.c`). Os pares `{atributo, posição}`
+  vêm depois dos registros do banco 2, antes do alinhamento a 8, e a
+  contagem fica no byte que era reservado (`nremap`, até 16 pares, só em
+  shaders de vértice). Pacotes antigos continuam valendo: esse byte era
+  sempre 0.
 - **Runtime, memória dos pools:** o censo de texturas e buffers por pool só
   aparecia no log de jogos com memória preguiçosa. Agora a lista das maiores
   texturas vem com o total de todos os pools (texturas e buffers vivos,

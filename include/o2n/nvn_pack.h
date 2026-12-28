@@ -128,12 +128,6 @@ typedef struct {
    shader (tools/shaders/o2n_shbuild.py, the extraction's programs.tsv). 0
    in packs written before the field. */
 #define O2N_PACK_GS_PASSTHROUGH 0x01u
-/* O2nPackEntry.flags: a vertex shader that reads some of the game's vertex
-   attributes 16..31 at locations 0..15 it leaves free (the compiler takes
-   16; tools/shaders/o2n_shbuild.py remap_attrs). nremap pairs {attribute,
-   location} follow the bank 2 records, before the padding to 8; the
-   runtime binds the game's attribute at that location while the shader is
-   bound (nvn_dk.c vattrib_bind). */
 #define O2N_PACK_ATTR_REMAP 0x02u
 #define O2N_PACK_ATTR_REMAP_MAX 16u
 typedef struct {
@@ -141,7 +135,7 @@ typedef struct {
     uint8_t ncbuf, ntex, nimg, nsbuf;
     uint8_t flags;  /* O2N_PACK_* entry flags */
     uint8_t nc2tex; /* bank 2 texture records; 0 in packs written before them */
-    uint8_t nremap; /* attribute pairs with O2N_PACK_ATTR_REMAP, else 0 */
+    uint8_t nremap;
     uint8_t bind[]; /* {binding, slot} pairs, then O2nPackC2Tex records */
 } O2nPackEntry;
 

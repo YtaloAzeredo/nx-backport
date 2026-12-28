@@ -34,7 +34,6 @@ POOL_FREE_SITES = {
 TBNZ_W0_BIT0_MASK = 0xFFF8001F
 TBNZ_W0_BIT0 = 0x37000000
 NOP = 0xD503201F
-READ_LOW_MEMORY_MIB = 192
 
 
 def profile_keys(folder: Path) -> dict[str, str]:
@@ -123,7 +122,7 @@ class ProfilesTest(unittest.TestCase):
                 self.assertEqual(old & TBNZ_W0_BIT0_MASK, TBNZ_W0_BIT0, "0x%08x" % old)
                 self.assertEqual(new, NOP, "0x%08x" % new)
 
-    def test_orbitals_reads_wait_while_memory_is_short(self):
+    def orbitals_game_ini(self) -> list[str]:
         with tempfile.TemporaryDirectory() as tmp:
             copy = Path(tmp) / "orbitals"
             shutil.copytree(GAMES / "orbitals", copy, ignore=shutil.ignore_patterns("local.ini"))
@@ -136,8 +135,17 @@ class ProfilesTest(unittest.TestCase):
                 timeout=120,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
-            lines = game_ini.read_text().splitlines()
-            self.assertIn("read_low_memory_mib = %d" % READ_LOW_MEMORY_MIB, lines)
+            return game_ini.read_text().splitlines()
+
+    def test_orbitals_reads_never_wait_for_memory(self):
+        lines = self.orbitals_game_ini()
+        self.assertFalse([ln for ln in lines if ln.startswith("read_low_memory_mib")], lines)
+
+    def test_orbitals_draws_textures_at_full_size(self):
+        self.assertIn("texture_size = full", self.orbitals_game_ini())
+
+    def test_orbitals_keeps_unmipped_textures_at_half_size(self):
+        self.assertIn("texture_half_unmipped = on", self.orbitals_game_ini())
 
 
 if __name__ == "__main__":

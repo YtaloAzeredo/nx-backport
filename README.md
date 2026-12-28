@@ -129,6 +129,22 @@ Depois, o pacote de shaders e, se houver, o de vídeos. O passo a passo
 completo está em [docs/usage.md](docs/usage.md), e o build em
 [docs/building.md](docs/building.md).
 
+### Cvars do perfil de dispositivo
+
+Um jogo em Unreal Engine 5 com `cvars.ini` no perfil (hoje, o Orbitals)
+recebe cvars por um pacote de sobreposição da RomFS, sem mexer no dump:
+
+```bash
+python3 -I tools/host/o2n_cvarpack.py <dump>/updates/<versão>/romfs games/<pasta>/cvars.ini <saída>/movies.pack
+```
+
+O `cvars.ini` diz o `.pak`, o ini e os arquivos que o jogo nunca lê e cujo
+espaço o ini novo ocupa (`pak`, `ini`, `room`). Depois vem uma seção por
+perfil de dispositivo, com linhas `cvar = valor`. Aponte o `movie_pack` do
+`local.ini` para o pacote e envie com
+`python3 -I scripts/sdftp.py push-movies games/<pasta>`. Cada jogo tem um
+só `movies.pack`: o de cvars toma o lugar do de vídeos.
+
 ## Cartão SD: não misture com o Ounce2NX oficial
 
 O app, a pasta `/switch/ounce2nx/` e o runtime têm os mesmos nomes do

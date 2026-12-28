@@ -149,11 +149,6 @@ NVN2_STAGE_INDEX = {"vs": 0, "hs": 1, "ds": 2, "gs": 3, "ps": 4}
 GS_INPUT = "triangles"
 NVN2_STAGE_BANK = 25
 PRECISE = re.compile(r"\bprecise\s+")
-# uam takes vertex attribute locations 0..15 (Mesa's 16 generic attributes);
-# the GPU and deko3d have 32. A vertex shader reading one past 15 reads it at
-# a location it leaves free instead, and its entry in the pack says which
-# (include/o2n/nvn_pack.h O2N_PACK_ATTR_REMAP): the runtime binds the game's
-# attribute there.
 UAM_ATTRS = 16
 ATTR_DECL = re.compile(rb"^layout \(location = (\d+)\) in (\w+) in_attr(\d+);$", re.M)
 HOIST_OFF = "QueryHostConditionalHoist"  # the step the second version is built without
@@ -919,10 +914,6 @@ def glsl_gz(opts, key):
 
 
 def remap_attrs(data):
-    """(source, [[location, new location], ...]): a vertex shader's inputs
-    at locations UAM_ATTRS and up moved to the lowest locations it leaves
-    free, in order; the source as it is and [] when none is past the limit
-    or too few are free."""
     decls = ATTR_DECL.findall(data)
     used = {int(m[0]) for m in decls}
     high = sorted(loc for loc in used if loc >= UAM_ATTRS)
@@ -941,8 +932,6 @@ def remap_attrs(data):
 
 
 def remap_glsl(opts, key, data):
-    """data with remap_attrs applied when key is a vertex shader that needs
-    it, its pairs then written to glsl/<key>.json (attr_remap)."""
     if not any(int(m[0]) >= UAM_ATTRS for m in ATTR_DECL.findall(data)):
         return data
     path = os.path.join(opts.work, "glsl", key + ".json")
@@ -960,8 +949,6 @@ def remap_glsl(opts, key, data):
 
 
 def remap_stored(opts, jobs):
-    """remap_glsl on the stored GLSL of jobs' vertex shaders (one translated
-    before the remap existed); how many it changed."""
 
     def one(key):
         data = read_glsl(opts, key)

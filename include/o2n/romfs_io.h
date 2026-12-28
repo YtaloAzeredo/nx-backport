@@ -151,16 +151,8 @@ void o2n_romfs_io_report(void);
    thread. */
 #define O2N_ROMFS_RECENT 16384u
 void o2n_romfs_io_log_recent(uint64_t lo, uint64_t hi, uint32_t max, uint32_t latest);
-/* read_low_memory_mib (0: off): a read of 128 KiB or more first waits, in
-   10 ms steps up to 500 ms, while the process has less than mib MiB free,
-   so a game that reads ahead of what it frees (a level load) frees some of
-   what it read before reading more. The reader is the game's thread. */
 void o2n_romfs_io_set_low_memory(uint32_t mib);
-/* Logs what those waits did, when it changed. Supervisor. */
 void o2n_romfs_io_low_memory_status(void);
-/* Logs the kept reads of the base game's files oldest first, consecutive
-   bytes of one file joined: which files and ranges the game read, in its
-   order. Supervisor, at the stop. */
 void o2n_romfs_io_log_order(void);
 
 /* romfs_boot.c. dir is the dump's romfs folder ("sdmc:/..."), or empty.

@@ -48,9 +48,6 @@ typedef struct {
 static O2nSpin g_lazy_lock = O2N_SPIN_INIT;
 static Slot g_slot[O2N_ROMFS_LAZY_OPEN];
 static uint32_t g_hand, g_lazy_opens, g_lazy_closes, g_open_failed;
-/* Reads that wait while the process is short of memory
-   (o2n_romfs_io_set_low_memory): the floor, the reads that waited, how
-   long, how many saw memory come back, and the least free seen. */
 #define LOW_READ_MIN (128u << 10)
 #define LOW_STEP_NS 10000000ull
 #define LOW_WAIT_NS 500000000ull

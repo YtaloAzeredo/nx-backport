@@ -1419,9 +1419,8 @@ static uint32_t g_phys_fail_logged, g_phys_big_logged, g_phys_oom_logged;
 #define PHYS_BIG_LOGGED 24u
 #define PHYS_FAIL_LOGGED 8u /* then every 64th failure */
 #define MAP_SITES_SHOWN 32u
+#define MAP_SITES_PERIODIC_EVERY 12u
 static O2nMapSites g_map_sites;
-/* Which chain mapped each 64 KiB of the alias region (where the game's
-   MapPhysicalMemory maps go), so an unmap is taken off that chain. */
 #define MAP_OWNER_CHUNKS ((64ull << 30) >> O2N_MAPSITE_CHUNK_SHIFT)
 static uint16_t g_map_owner[MAP_OWNER_CHUNKS];
 static uint32_t g_map_owner_set;
@@ -1494,7 +1493,7 @@ static uint32_t map_chain(uint64_t first, uint64_t game_fp, uint64_t *at)
     return d;
 }
 
-static void map_sites_report(void)
+static void map_sites_report(uint32_t shown)
 {
     const O2nMapSites *t = &g_map_sites;
     uint64_t chains = 0, bytes = __atomic_load_n(&t->other_bytes, __ATOMIC_RELAXED), freed = 0;
@@ -1509,7 +1508,7 @@ static void map_sites_report(void)
         return;
     }
     uint32_t top[MAP_SITES_SHOWN];
-    uint32_t n = o2n_mapsite_top(t, top, MAP_SITES_SHOWN);
+    uint32_t n = o2n_mapsite_top(t, top, shown < MAP_SITES_SHOWN ? shown : MAP_SITES_SHOWN);
     O2N_INFO("game memory by caller: %lu MiB mapped in all from %lu call chains told apart by "
              "their first %u frames, %lu MiB of it unmapped since and taken off its chain (%lu "
              "MiB more in %lu unmaps was no chain's: outside the table, or its chain lost its "
@@ -1705,9 +1704,18 @@ void o2n_gate_phys_status(bool final)
              failed ? ", see the first ones above" : "",
              (unsigned long)__atomic_load_n(&p->oom_waited, __ATOMIC_RELAXED),
              (unsigned long)free_mib);
+    static uint32_t since;
     if (final) {
-        map_sites_report();
+        map_sites_report(MAP_SITES_SHOWN);
+    } else if (++since >= MAP_SITES_PERIODIC_EVERY) {
+        since = 0;
+        map_sites_report(O2N_GATE_MAP_SITES_BRIEF);
     }
+}
+
+void o2n_gate_map_sites_report(uint32_t shown)
+{
+    map_sites_report(shown);
 }
 
 /* The game sizes its heap from some pair of memory-size IDs. The first use

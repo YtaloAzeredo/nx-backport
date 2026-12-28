@@ -1075,6 +1075,12 @@ static void pack_open(void)
         return;
     }
     g_pack_tried = true;
+    if (o2n_log_get_level() != O2N_LOG_OFF) {
+        FILE *stale = log_fopen("shaders-missing.txt", "w");
+        if (stale) {
+            fclose(stale);
+        }
+    }
     sbuf_fix_open();
     gsfold_open();
     warm_read();
@@ -5114,10 +5120,13 @@ static O2nTexKeep g_tex_keep;
    would look at them all under the lock. Service thread. */
 static uint32_t g_tex_low;
 
+static void half_free(uint32_t slot, NvnTexHost *h);
+
 static void tex_free(uint32_t slot)
 {
     NvnTexHost *h = nvn_tex_host(slot);
     if (h) {
+        half_free(slot, h);
         h->fini = 0;
         h->ok = 0;
         __atomic_store_n(&h->used, 0, __ATOMIC_RELEASE);
@@ -5366,13 +5375,14 @@ static void shader_seen(uint64_t addr, uint64_t size)
 static uint64_t g_cut_tex, g_cut_bytes, g_cut_given;
 static uint32_t g_cut_refused, g_cut_over;
 
-static void cut_drop(uint32_t slot, NvnPoolHost *h, uint64_t off, uint64_t lead)
+static bool chunks_drop(NvnPoolHost *h, uint64_t off, uint64_t lead, uint64_t *given)
 {
     const O2nCommit *c = &g_o2n_commit;
     uint64_t a = (uint64_t)(uintptr_t)h->cpu + off;
     bool lazy = o2n_commit_inside(c, a);
+    *given = 0;
     if (!lead || (!lazy && !(gb_ready() && gb_own_on() && a - g_o2n_gb.base < g_o2n_gb.size))) {
-        return;
+        return false;
     }
     uint64_t chunk = lazy ? 1ull << c->shift : O2N_GB_CHUNK;
     uint64_t lo = (a + chunk - 1) & ~(chunk - 1), hi = (a + lead) & ~(chunk - 1);
@@ -5403,6 +5413,16 @@ static void cut_drop(uint32_t slot, NvnPoolHost *h, uint64_t off, uint64_t lead)
             run = 0;
         }
     }
+    *given = got;
+    return true;
+}
+
+static void cut_drop(uint32_t slot, NvnPoolHost *h, uint64_t off, uint64_t lead)
+{
+    uint64_t got = 0;
+    if (!chunks_drop(h, off, lead, &got)) {
+        return;
+    }
     if (!h->cut_hi) {
         h->cut_lo = off;
         h->cut_hi = off + lead;
@@ -5421,6 +5441,268 @@ static void cut_drop(uint32_t slot, NvnPoolHost *h, uint64_t off, uint64_t lead)
     }
 }
 
+#define HALF_PEND 8
+#define HALF_SEEN 64
+#define HALF_PARK 64
+typedef struct {
+    uint32_t slot;
+    uint64_t addr, size, given, back;
+} HalfSeen;
+typedef struct {
+    uint32_t pool;
+    bool counted;
+    DkMemBlock mb;
+    uint64_t bytes;
+} HalfPark;
+static uint64_t g_half_tex, g_half_bytes, g_half_given, g_half_copy;
+static uint64_t g_half_live_bytes, g_half_live_copy, g_half_back;
+static uint32_t g_half_live, g_half_touched, g_half_skipped;
+uint8_t g_nvn_half_copies;
+static DkMemBlock g_half_pend[HALF_PEND];
+static HalfSeen g_half_seen[HALF_SEEN];
+static uint32_t g_half_seen_n;
+static HalfPark g_half_park[HALF_PARK];
+static O2nSpin g_half_lock = O2N_SPIN_INIT;
+
+static int half_pend_find(uint64_t mb)
+{
+    for (int i = 0; mb && i < HALF_PEND; i++) {
+        if (g_half_pend[i] && (uint64_t)(uintptr_t)g_half_pend[i] == mb) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static uint32_t half_block(NvnCall *c)
+{
+    if (c->a[0] == 1) {
+        int k = half_pend_find(c->a[1]);
+        if (k < 0) {
+            return k_fail;
+        }
+        dkMemBlockDestroy(g_half_pend[k]);
+        g_half_pend[k] = NULL;
+        return 0;
+    }
+    if (make_device(g_nvn.origin, g_nvn.depth) != 0) {
+        return k_fail;
+    }
+    int k = -1;
+    for (int i = 0; i < HALF_PEND && k < 0; i++) {
+        k = g_half_pend[i] ? -1 : i;
+    }
+    uint64_t size = O2N_ALIGN_UP(c->a[1], 0x10000ull);
+    c->a[1] = c->a[2] = 0;
+    if (k < 0 || !size || size > 0xFFFFFFFFull) {
+        return k_fail;
+    }
+    DkMemBlockMaker mm;
+    dkMemBlockMakerDefaults(&mm, g_nvn.dev, (uint32_t)size);
+    mm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image;
+    DkMemBlock mb = memblock_create(&mm);
+    if (!mb) {
+        ONCE("NVN: no memory for a %lu KiB half-size image (texture_half_unmipped); the texture "
+             "keeps its full size",
+             (unsigned long)(size >> 10));
+        return k_fail;
+    }
+    g_half_pend[k] = mb;
+    c->a[1] = (uint64_t)(uintptr_t)mb;
+    c->a[2] = (uint64_t)(uintptr_t)dkMemBlockGetCpuAddr(mb);
+    return 0;
+}
+
+static bool half_take(NvnCall *c, uint32_t slot, NvnTexHost *h, NvnPoolHost *ph,
+                      const NvnTex *t, bool off_page)
+{
+    int k = half_pend_find(c->a[4]);
+    O2nHalf p;
+    uint64_t off = (uint64_t)t->off, n = c->a[1];
+    if (k < 0 || t->cut || off_page || ph->vp || (ph->state == 1 && ph->mb) || !ph->cpu ||
+        !(ph->flags & NVN_POOL_SHADER_CODE) || !o2n_nvn_half_pick(t, ph->flags, &p) ||
+        n != o2n_half_src_bytes(&p)) {
+        return false;
+    }
+    for (const NvnRange *e = ph->ranges; e; e = e->next) {
+        if (e->lo < off + n && e->hi > off) {
+            return false;
+        }
+    }
+    DkMemBlock mb = g_half_pend[k];
+    NvnTex half;
+    DkImageLayout hl;
+    o2n_nvn_half_tex(t, &p, &half);
+    if (!o2n_nvn_layout(&half, &hl) || dkImageLayoutGetSize(&hl) != o2n_half_dst_bytes(&p) ||
+        dkImageLayoutGetSize(&hl) > dkMemBlockGetSize(mb)) {
+        return false;
+    }
+    uint32_t err0 = g_dk_errors;
+    dkImageInitialize(&h->img, &hl, mb, 0);
+    if (g_dk_errors != err0) {
+        return false;
+    }
+    g_half_pend[k] = NULL;
+    bool test = __atomic_load_n(&g_nvn_half_test, __ATOMIC_ACQUIRE) == 3;
+    h->ok = 1;
+    h->half = test ? 2 : 1;
+    h->half_mb = mb;
+    h->width = p.width / 2;
+    h->height = p.height / 2;
+    h->levels = 1;
+    h->gpu = dkMemBlockGetGpuAddr(mb);
+    h->ibytes = dkImageLayoutGetSize(&hl);
+    h->bytes = h->ibytes;
+    h->half_bytes = n;
+    c->a[2] = h->gpu;
+    c->a[5] = 1;
+    uint64_t got = 0;
+    (void)chunks_drop(ph, off, n, &got);
+    ph->dropped += got;
+    if (test) {
+        return true;
+    }
+    __atomic_add_fetch(&g_half_tex, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_half_bytes, n, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_half_given, got, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_half_copy, h->ibytes, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_half_live, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_half_live_bytes, n, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_half_live_copy, h->ibytes, __ATOMIC_RELAXED);
+    o2n_spin_lock(&g_half_lock);
+    if (g_half_seen_n < HALF_SEEN) {
+        g_half_seen[g_half_seen_n++] =
+            (HalfSeen){slot, (uint64_t)(uintptr_t)ph->cpu + off, n, got, 0};
+    }
+    o2n_spin_unlock(&g_half_lock);
+    static uint32_t logged;
+    if (logged < 4) {
+        logged++;
+        O2N_INFO("NVN: texture %u (%ux%u, format 0x%x) in memory pool %u + 0x%lx is kept at "
+                 "half size, %ux%u (texture_half_unmipped): %lu of %lu KiB of its storage given "
+                 "back, a %lu KiB image made",
+                 slot, p.width, p.height, t->format, h->pool, (unsigned long)off, h->width,
+                 h->height, (unsigned long)(got >> 10), (unsigned long)(n >> 10),
+                 (unsigned long)(h->ibytes >> 10));
+    }
+    return true;
+}
+
+static void half_free(uint32_t slot, NvnTexHost *h)
+{
+    if (!h->half_mb) {
+        return;
+    }
+    const NvnPoolHost *ph = h->pool && h->pool <= NVN_MAX_POOLS ? &g_nvn.pools[h->pool - 1] : NULL;
+    int k = -1;
+    for (int i = 0; ph && ph->state == 1 && i < HALF_PARK && k < 0; i++) {
+        k = g_half_park[i].mb ? -1 : i;
+    }
+    if (k >= 0) {
+        g_half_park[k] = (HalfPark){h->pool, h->half == 1, h->half_mb, h->ibytes};
+    } else {
+        dkMemBlockDestroy(h->half_mb);
+        if (h->half == 1) {
+            __atomic_sub_fetch(&g_half_live_copy, h->ibytes, __ATOMIC_RELAXED);
+        }
+    }
+    h->half_mb = NULL;
+    if (h->half == 1) {
+        __atomic_sub_fetch(&g_half_live, 1, __ATOMIC_RELAXED);
+        __atomic_sub_fetch(&g_half_live_bytes, h->half_bytes, __ATOMIC_RELAXED);
+        o2n_spin_lock(&g_half_lock);
+        for (uint32_t i = 0; i < g_half_seen_n; i++) {
+            if (g_half_seen[i].slot == slot) {
+                g_half_seen[i] = g_half_seen[--g_half_seen_n];
+                break;
+            }
+        }
+        o2n_spin_unlock(&g_half_lock);
+    }
+    h->half = 0;
+}
+
+static void half_park_drop(uint32_t pool)
+{
+    for (uint32_t i = 0; i < HALF_PARK; i++) {
+        HalfPark *e = &g_half_park[i];
+        if (e->mb && e->pool == pool) {
+            dkMemBlockDestroy(e->mb);
+            if (e->counted) {
+                __atomic_sub_fetch(&g_half_live_copy, e->bytes, __ATOMIC_RELAXED);
+            }
+            *e = (HalfPark){0};
+        }
+    }
+}
+
+static uint64_t half_out(const HalfSeen *e)
+{
+    const O2nCommit *c = &g_o2n_commit;
+    if (!o2n_commit_inside(c, e->addr)) {
+        return o2n_gb_out(&g_o2n_gb, e->addr, e->size);
+    }
+    uint64_t ch = 1ull << c->shift, out = 0;
+    for (uint64_t a = (e->addr + ch - 1) & ~(ch - 1); a + ch <= e->addr + e->size; a += ch) {
+        out += o2n_commit_mapped(c, a) ? 0 : ch;
+    }
+    return out;
+}
+
+static void half_log(void)
+{
+    static uint64_t last_tex, last_back;
+    static uint32_t last_written;
+    static bool told;
+    uint64_t n = __atomic_load_n(&g_half_tex, __ATOMIC_RELAXED);
+    if (!n) {
+        return;
+    }
+    uint32_t first = 0;
+    uint64_t first_back = 0;
+    o2n_spin_lock(&g_half_lock);
+    for (uint32_t i = 0; i < g_half_seen_n; i++) {
+        HalfSeen *e = &g_half_seen[i];
+        uint64_t out = half_out(e), b = e->given > out ? e->given - out : 0;
+        if (b > e->back) {
+            g_half_touched += e->back == 0;
+            g_half_back += b - e->back;
+            e->back = b;
+            if (!first) {
+                first = e->slot;
+                first_back = b;
+            }
+        }
+    }
+    o2n_spin_unlock(&g_half_lock);
+    if (first && !told) {
+        told = true;
+        O2N_INFO("NVN: texture %u, kept at half size (texture_half_unmipped): %lu KiB of the "
+                 "storage it gave back is mapped again (the game or the GPU touched it; it reads "
+                 "zero there)",
+                 first, (unsigned long)(first_back >> 10));
+    }
+    uint32_t written = __atomic_load_n(&g_nvn_half_written, __ATOMIC_RELAXED);
+    if (n == last_tex && g_half_back == last_back && written == last_written) {
+        return;
+    }
+    last_tex = n;
+    last_back = g_half_back;
+    last_written = written;
+    O2N_INFO("memory: %lu textures kept at half size (texture_half_unmipped): %lu MiB of storage, "
+             "%lu MiB of it given back, %lu MiB of half images made on the CPU in %lu ms; %u "
+             "writes or targets after the give-back, %u copies skipped, %u textures with %lu "
+             "MiB given back mapped again",
+             (unsigned long)n,
+             (unsigned long)(__atomic_load_n(&g_half_bytes, __ATOMIC_RELAXED) >> 20),
+             (unsigned long)(__atomic_load_n(&g_half_given, __ATOMIC_RELAXED) >> 20),
+             (unsigned long)(__atomic_load_n(&g_half_copy, __ATOMIC_RELAXED) >> 20),
+             (unsigned long)(armTicksToNs(__atomic_load_n(&g_nvn_half_ticks, __ATOMIC_RELAXED)) /
+                             1000000),
+             written, __atomic_load_n(&g_half_skipped, __ATOMIC_RELAXED), g_half_touched,
+             (unsigned long)(g_half_back >> 20));
+}
+
 static uint32_t pool_block(uint32_t slot, bool destroy)
 {
     if (!slot || slot > NVN_MAX_POOLS) {
@@ -5430,6 +5712,7 @@ static uint32_t pool_block(uint32_t slot, bool destroy)
     if (destroy) {
         o2n_nvn_gpu_span_drop(slot); /* before its blocks go: their GPU ranges can be reused */
         (void)o2n_tex_keep_drop(&g_tex_keep, tex_kept_in_pool, &slot);
+        half_park_drop(slot);
         o2n_nvn_vpool_destroy(slot);
         ranges_destroy(h);
         free(h->seen);
@@ -5750,10 +6033,6 @@ static void census_all_log(void)
              (unsigned long)(a.buf_bytes >> 20), (unsigned long)(a.buf_freed_bytes >> 20));
 }
 
-/* What a kind of texture is likely for, from its shape and format, for
-   the summary of the largest kinds: TEX_CLASS_PLAIN is a 2D texture of one
-   level the game uploads (its user interface and the like), COMPRESSIBLE
-   one it renders to. */
 enum {
     TEX_CLASS_PLAIN,
     TEX_CLASS_COMPRESSIBLE,
@@ -5813,6 +6092,7 @@ static void top_log(void)
 {
     gb_status();
     cut_log();
+    half_log();
     nv_mem_log();
     census_all_log();
     static uint32_t logged = ~0u;
@@ -5832,6 +6112,13 @@ static void top_log(void)
         live[i] = s[i].bytes > fb ? s[i].bytes - fb : 0;
     }
     top_class_log(s, live, nlive, n);
+    if (__atomic_load_n(&g_half_tex, __ATOMIC_RELAXED)) {
+        O2N_INFO("memory: textures kept at half size (texture_half_unmipped): %u live over %lu "
+                 "MiB of storage; %lu MiB of half images held",
+                 __atomic_load_n(&g_half_live, __ATOMIC_RELAXED),
+                 (unsigned long)(__atomic_load_n(&g_half_live_bytes, __ATOMIC_RELAXED) >> 20),
+                 (unsigned long)(__atomic_load_n(&g_half_live_copy, __ATOMIC_RELAXED) >> 20));
+    }
     /* Largest live storage first: what the textures hold now. */
     for (uint32_t i = 0; i < n && i < TOP_SHOWN; i++) {
         uint32_t m = i;
@@ -6210,6 +6497,9 @@ static uint32_t tex_init(NvnCall *c)
                      "levels another texture left out (texture_size): it reads zero there",
                      h->pool, (unsigned long)t->off, h->width, h->height, h->format);
         }
+    }
+    if (c->a[4] && half_take(c, slot, h, ph, t, off_page)) {
+        return 0;
     }
     if ((ph->flags & NVN_POOL_VIRTUAL) && ph->state == 0) {
         pool_block(h->pool, false); /* its GPU range */
@@ -10169,8 +10459,6 @@ static uint32_t nvn_stage_mask_to_dk(uint32_t m)
 
 static void vattrib_bind(NvnReplayState *rs, DkCmdBuf cb, const uint32_t *words, uint32_t n);
 
-/* The bound vertex shader's attribute remap is vs's (NULL: none): when it
-   changes, the game's attribute state is sent again with it. */
 static void vremap_set(NvnQueueHost *q, const NvnShader *vs)
 {
     NvnReplayState *rs = &q->rs;
@@ -11101,6 +11389,8 @@ void o2n_nvn_rx_first_image(void)
 #define DD_VB_MAX (256u << 10) /* vertex bytes of one buffer for one draw */
 #define DD_UBO_MAX (64u << 10)
 #define DD_IDX_MAX (64u << 10)
+#define DD_SBUF_DESC_MAX (256u << 10)
+#define DD_STREAM_ZERO_BYTES 16u
 
 enum { DD_TAG_REC = 1, DD_TAG_MEM = 2, DD_TAG_PRESENT = 3, DD_TAG_TEX = 4 };
 #define DD_TEX_MAX 512u
@@ -11116,6 +11406,7 @@ enum {
     DD_MEM_SSBO = 6,
     DD_MEM_INDIRECT = 7,
     DD_MEM_TEXTURE = 8, /* the texture descriptor a handle names, as the GPU reads it */
+    DD_MEM_SSBO_DESC = 9,
     DD_MEM_SAME = 0x100,
 };
 #define DD_SEEN 4096u /* power of two */
@@ -11781,6 +12072,28 @@ static void dd_vb(const NvnQueueHost *q, uint32_t op, const void *pl)
     }
 }
 
+static void dd_desc_sbufs(const NvnQueueHost *q, uint32_t dk_stage, uint32_t ns)
+{
+    const NvnProgHost *p = nvn_prog_host(q->rs.gprog[dk_stage]);
+    for (uint32_t i = 0; p && p->state == 1 && i < p->n; i++) {
+        const NvnShader *sh = p->sh[i];
+        for (uint32_t k = 0; sh && sh->dk_stage == dk_stage && k < sh->nsbuf; k++) {
+            uint32_t sl = sh->sbuf[k].slot;
+            if (sl < O2N_PACK_SBUF_UBO0_DESC || sl == O2N_SBUF_NONE) {
+                continue;
+            }
+            UboDesc d = ubo_desc(&q->rs, ns, sl - O2N_PACK_SBUF_UBO0_DESC);
+            if (d.why || !d.gpu || !d.size) {
+                continue;
+            }
+            uint32_t n = d.size < DD_SBUF_DESC_MAX ? d.size : DD_SBUF_DESC_MAX;
+            const void *cpu = d.pool ? g_nvn.pools[d.pool - 1].cpu + (d.addr & 0xFFFFFFFFull)
+                                     : NULL;
+            dd_mem_at(q, DD_MEM_SSBO_DESC, ns << 8 | sh->sbuf[k].binding, d.gpu, cpu, n, 0, 0);
+        }
+    }
+}
+
 static void dd_record(const NvnQueueHost *q, uint32_t op, const void *pl, uint32_t size)
 {
     uint32_t qi = (uint32_t)(q - g_nvn.queues);
@@ -11899,6 +12212,11 @@ static void dd_record(const NvnQueueHost *q, uint32_t op, const void *pl, uint32
         /* A per-instance stream reads row base_instance + instance / divisor. */
         int64_t rlo = dv ? ilo : lo;
         int64_t rhi = dv ? ilo + (ihi - ilo) / dv : hi;
+        if (a && !st && sz) {
+            dd_mem(q, DD_MEM_VERTEX, s, a,
+                   sz < DD_STREAM_ZERO_BYTES ? (uint32_t)sz : DD_STREAM_ZERO_BYTES, 0, 0);
+            continue;
+        }
         if (!a || !st || rlo < 0 || rhi < rlo) {
             continue;
         }
@@ -11924,6 +12242,8 @@ static void dd_record(const NvnQueueHost *q, uint32_t op, const void *pl, uint32
             }
         }
     }
+    dd_desc_sbufs(q, DkStage_Vertex, NVN_STAGE_VERTEX);
+    dd_desc_sbufs(q, DkStage_Fragment, NVN_STAGE_FRAGMENT);
     /* What it reads in its fragment stage and draws into: read back at the end. */
     const NvnProgHost *fp = nvn_prog_host(q->rs.gprog[DkStage_Fragment]);
     for (uint32_t i = 0; fp && fp->state == 1 && i < fp->n; i++) {
@@ -11934,6 +12254,16 @@ static void dd_record(const NvnQueueHost *q, uint32_t op, const void *pl, uint32
             const NvnRegEntry *e = (sl & O2N_PACK_TEX_FROM_IMAGE) || !hd
                                        ? NULL
                                        : nvn_reg_find(false, (uint32_t)(hd & 0xFFFFFu));
+            if (e) {
+                dd_tex_add(e->slot);
+            }
+        }
+        for (uint32_t k = 0; sh && sh->dk_stage == DkStage_Fragment && k < sh->nc2tex; k++) {
+            if (sh->c2tex[k].kind & O2N_PACK_C2_IMAGE) {
+                continue;
+            }
+            uint32_t hd = ubo_tex(&q->rs, NVN_STAGE_FRAGMENT, sh, &sh->c2tex[k]);
+            const NvnRegEntry *e = hd ? nvn_reg_find(false, hd & 0xFFFFFu) : NULL;
             if (e) {
                 dd_tex_add(e->slot);
             }
@@ -13611,6 +13941,72 @@ static void blit_image(NvnQueueHost *q, const RecTarget *src, const DkImageView 
     dkCmdBufBarrier(cb, DkBarrier_Full, DkInvalidateFlags_Image);
 }
 
+static bool half_of(const RecTarget *t)
+{
+    const NvnTexHost *h = t->tex ? nvn_tex_host(t->tex) : NULL;
+    return h && h->ok && h->half;
+}
+
+static DkImageRect half_rect(DkImageRect r)
+{
+    o2n_half_span(r.x, r.width, &r.x, &r.width);
+    o2n_half_span(r.y, r.height, &r.y, &r.height);
+    return r;
+}
+
+static bool half_copy(NvnQueueHost *q, const RecTarget *t, const DkImageView *v, DkImageRect r,
+                      const DkCopyBuf *buf, bool read, uint32_t flags)
+{
+    uint8_t on = __atomic_load_n(&g_nvn_half_copies, __ATOMIC_ACQUIRE);
+    const NvnTexHost *h = nvn_tex_host(t->tex);
+    uint32_t fmt = view_dk_format(t, v);
+    if ((on != 1 && on != 3) || !h || !fmt || !r.width || !r.height || r.z || r.depth > 1 ||
+        (uint64_t)r.x + r.width > 2ull * h->width || (uint64_t)r.y + r.height > 2ull * h->height) {
+        __atomic_add_fetch(&g_half_skipped, 1, __ATOMIC_RELAXED);
+        ONCE("NVN: a %s texture %u, kept at half size (texture_half_unmipped), at %u,%u %ux%u%s; "
+             "skipped",
+             read ? "copy out of" : "copy into", t->tex, r.x, r.y, r.width, r.height,
+             on != 1 && on != 3 ? " (the boot self-test found such copies not working)" : "");
+        return false;
+    }
+    QueueRing *qr = &g_rings[q - g_nvn.queues];
+    DkImageLayoutMaker lm;
+    dkImageLayoutMakerDefaults(&lm, g_nvn.dev);
+    lm.flags = DkImageFlags_Usage2DEngine;
+    lm.format = (DkImageFormat)fmt;
+    lm.dimensions[0] = r.width;
+    lm.dimensions[1] = r.height;
+    DkImageLayout l;
+    dkImageLayoutInitialize(&l, &lm);
+    bool grown;
+    if (dkImageLayoutGetAlignment(&l) > DK_MEMBLOCK_ALIGNMENT ||
+        !queue_block(&qr->bsrc, dkImageLayoutGetSize(&l),
+                     "a copy with a texture kept at half size", &grown)) {
+        __atomic_add_fetch(&g_half_skipped, 1, __ATOMIC_RELAXED);
+        return false;
+    }
+    DkImage img;
+    DkImageView tv;
+    dkImageInitialize(&img, &l, qr->bsrc.mem, 0);
+    dkImageViewDefaults(&tv, &img);
+    const DkImageRect tr = {0, 0, 0, r.width, r.height, 1};
+    DkImageRect hr = half_rect(r);
+    hr.depth = 1;
+    DkCmdBuf cb = q->cb;
+    dkCmdBufBarrier(cb, DkBarrier_Full, 0);
+    if (read) {
+        dkCmdBufBlitImage(cb, v, &hr, &tv, &tr, DkBlitFlag_FilterLinear, 0);
+        dkCmdBufBarrier(cb, DkBarrier_Full, 0);
+        dkCmdBufCopyImageToBuffer(cb, &tv, &tr, buf, flags);
+    } else {
+        dkCmdBufCopyBufferToImage(cb, buf, &tv, &tr, flags);
+        dkCmdBufBarrier(cb, DkBarrier_Full, 0);
+        dkCmdBufBlitImage(cb, &tv, &tr, v, &hr, DkBlitFlag_FilterLinear, 0);
+    }
+    dkCmdBufBarrier(cb, DkBarrier_Full, DkInvalidateFlags_Image);
+    return true;
+}
+
 /* The first few texture clears are logged as they reach the replay. */
 static uint32_t g_ct_told;
 #define CT_TOLD 8
@@ -13832,6 +14228,10 @@ static void clear_texture(NvnQueueHost *q, const RecClearTex *r)
         rt_bind(cb, rs, NULL, &pv, 1, NULL);
         DkScissor sc = {(uint32_t)r->r.x, (uint32_t)r->r.y, (uint32_t)r->r.width,
                         (uint32_t)r->r.height};
+        if (th->half) {
+            o2n_half_span(sc.x, sc.width, &sc.x, &sc.width);
+            o2n_half_span(sc.y, sc.height, &sc.y, &sc.height);
+        }
         dkCmdBufSetScissors(cb, 0, &sc, 1);
         dkCmdBufClearColor(cb, 0, r->mask & 0xF, r->rgba);
     }
@@ -15205,9 +15605,6 @@ static void vattrib_bind(NvnReplayState *rs, DkCmdBuf cb, const uint32_t *words,
              "bound as a constant float, as deko3d binds unused attributes",
              words[0]);
     }
-    /* The vertex shader reads these game attributes at other locations
-       (o2n/nvn_pack.h O2N_PACK_ATTR_REMAP); one the game left unset there
-       reads the unused attribute's constant. */
     for (uint32_t k = 0; k < rs->nvremap; k++) {
         uint32_t from = rs->vremap[k][0], to = rs->vremap[k][1];
         if (to < n) {
@@ -16452,7 +16849,13 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
                          r->image > 0 ? (uint32_t)r->image : 0};
         DkImageRect dr = rect(&r->r);
         dr.z += view_slice(&r->dst);
-        dkCmdBufCopyBufferToImage(cb, &src, &v, &dr, copy_flags(r->flags) & DkBlitFlag_Flip_Mask);
+        if (half_of(&r->dst)) {
+            (void)half_copy(q, &r->dst, &v, dr, &src, false,
+                            copy_flags(r->flags) & DkBlitFlag_Flip_Mask);
+        } else {
+            dkCmdBufCopyBufferToImage(cb, &src, &v, &dr,
+                                      copy_flags(r->flags) & DkBlitFlag_Flip_Mask);
+        }
         if (r->check_k) {
             copy_check_replay(cb, r);
         }
@@ -16486,7 +16889,13 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
         DkImageRect sr = rect(&r->r);
         sr.z += view_slice(&r->src);
         wlog_buf(q, W_BUF, r->dst, 0);
-        dkCmdBufCopyImageToBuffer(cb, &v, &sr, &dst, copy_flags(r->flags) & DkBlitFlag_Flip_Mask);
+        if (half_of(&r->src)) {
+            (void)half_copy(q, &r->src, &v, sr, &dst, true,
+                            copy_flags(r->flags) & DkBlitFlag_Flip_Mask);
+        } else {
+            dkCmdBufCopyImageToBuffer(cb, &v, &sr, &dst,
+                                      copy_flags(r->flags) & DkBlitFlag_Flip_Mask);
+        }
         static uint32_t logged;
         if (logged++ < 4) {
             O2N_INFO("NVN: texture %u read back into a buffer: region %d,%d,%d %dx%dx%d, "
@@ -16513,6 +16922,12 @@ static inline __attribute__((always_inline)) void replay_rec(void *ctx, uint32_t
             break;
         }
         DkImageRect sr = rect(&r->sr), dr = rect(&r->dr);
+        if (half_of(&r->src)) {
+            sr = half_rect(sr);
+        }
+        if (half_of(&r->dst)) {
+            dr = half_rect(dr);
+        }
         if (!copy_fit(&r->src, &sr, &r->dst, &dr)) {
             break;
         }
@@ -18774,8 +19189,10 @@ static const char *const k_nc_names[NC_OPS] = {
     [NC_SHADER_SEEN] = "shader seen", [NC_SHADER_POOL] = "shader pool",
     [NC_CS_TEST] = "compute test",
     [NC_GPU_BENCH] = "GPU bench",     [NC_SYNC_FINI] = "sync finalize",
+    [NC_TEX_HALF] = "texture half image",
 };
 _Static_assert(NC_GPU_BENCH < NC_OPS, "service call counters");
+_Static_assert(NC_TEX_HALF < NC_OPS, "service call counters");
 
 /* --- frame pacing ------------------------------------------------------------ */
 
@@ -23463,7 +23880,7 @@ static uint32_t texels(uint32_t slot, bool read, const NvnView *view, const NvnC
     DkCopyBuf b = {dkMemBlockGetGpuAddr(g_texel_mb), 0, 0}; /* packed rows */
     DkImageRect r = rect(rg);
     r.z += view_slice(&t);
-    if (read && texel_queue()) {
+    if (read && !h->half && texel_queue()) {
         dkCmdBufClear(g_texel_cb); /* back to the start of its memory */
         dkCmdBufCopyImageToBuffer(g_texel_cb, &v, &r, &b, 0);
         dkQueueSubmitCommands(g_texel_q, dkCmdBufFinishList(g_texel_cb));
@@ -23485,7 +23902,10 @@ static uint32_t texels(uint32_t slot, bool read, const NvnView *view, const NvnC
     ring_begin(q);
     /* After the queue's earlier work (a read sees what it rendered). */
     dkCmdBufBarrier(q->cb, DkBarrier_Full, 0);
-    if (read) {
+    bool done = true;
+    if (h->half) {
+        done = half_copy(q, &t, &v, r, &b, read, 0);
+    } else if (read) {
         dkCmdBufCopyImageToBuffer(q->cb, &v, &r, &b, 0);
     } else {
         dkCmdBufCopyBufferToImage(q->cb, &b, &v, &r, 0);
@@ -23494,6 +23914,9 @@ static uint32_t texels(uint32_t slot, bool read, const NvnView *view, const NvnC
     }
     ring_submit(q);
     dkQueueWaitIdle(q->q);
+    if (!done) {
+        return k_fail;
+    }
     if (read) {
         memcpy(dst, stg, total);
         if (raw && raw_src && raw_len) {
@@ -23695,6 +24118,9 @@ static uint32_t service_call(NvnCall *c)
     }
     case NC_TEX_INIT:
         r = tex_init(c);
+        break;
+    case NC_TEX_HALF:
+        r = half_block(c);
         break;
     case NC_SYNC_FINI:
         /* nvn.c nvnSyncFinalize, queued after the work that names it */

@@ -577,6 +577,7 @@ static void report(void)
     }
     o2n_pause_unlock();
     o2n_romfs_io_report();
+    o2n_gate_map_sites_report(O2N_GATE_MAP_SITES_BRIEF);
     O2N_INFO("stall: %u game thread(s); each was paused only to copy its registers", n);
     for (uint32_t i = 0; i < total; i++) {
         log_snap(&g_snaps[i], svc_thread && i == 0 ? "graphics service" : "game");

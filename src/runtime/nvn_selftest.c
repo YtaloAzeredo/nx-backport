@@ -16,6 +16,8 @@
 #include <string.h>
 
 #include "nvn_priv.h"
+#include "o2n/blocklinear.h"
+#include "o2n/commit.h"
 #include "o2n/commit_boot.h"
 #include "o2n/gate.h"
 #include "o2n/gfx.h"
@@ -1219,6 +1221,342 @@ out:
     }
     free(ctl);
     free(m);
+    return ok;
+}
+
+#define HALF_W 2048u
+#define HALF_TEX_BYTES (HALF_W * HALF_W * 4u)
+#define HALF_B_W (HALF_W / 2u)
+#define HALF_B_BYTES (HALF_B_W * HALF_B_W * 4u)
+#define HALF_R_OFF (HALF_TEX_BYTES + HALF_B_BYTES)
+#define HALF_R_BYTES (2u << 20)
+#define HALF_CMD_OFF (1u << 20)
+#define HALF_CMD_SIZE (16u << 10)
+#define HALF_ALL (HALF_R_OFF + HALF_R_BYTES)
+#define HALF_AT (O2N_SIDE_SIZE - (64ull << 20))
+#define HALF_BAND 256u
+#define HALF_PUT 512u
+#define HALF_PUT_W 64u
+#define HALF_PUT_WORD 0xFF4080C0u
+
+static uint32_t half_word(uint32_t x, uint32_t y)
+{
+    uint32_t v = x * 0x9E3779B1u ^ y * 0x85EBCA77u ^ 0x27D4EB2Fu;
+    v ^= v >> 15;
+    v *= 0x2C1B3C6Du;
+    v ^= v >> 12;
+    v *= 0x297A2D39u;
+    v ^= v >> 15;
+    return v;
+}
+
+static void half_src(uint8_t *s)
+{
+    for (uint32_t y = 0; y < HALF_W; y++) {
+        for (uint32_t x = 0; x < HALF_W; x++) {
+            uint64_t o = o2n_bl_offset(x * 4, y, HALF_W * 4, 4);
+            o = (o & ~0x60ull) | (o & 0x20ull) << 1 | (o & 0x40ull) >> 1;
+            uint32_t w = half_word(x, y);
+            memcpy(s + o, &w, 4);
+        }
+    }
+}
+
+static void half_want(uint32_t x, uint32_t y, uint8_t *out)
+{
+    uint32_t w[4] = {half_word(2 * x, 2 * y), half_word(2 * x + 1, 2 * y),
+                     half_word(2 * x, 2 * y + 1), half_word(2 * x + 1, 2 * y + 1)};
+    o2n_half_texel((const uint8_t *)&w[0], (const uint8_t *)&w[1], (const uint8_t *)&w[2],
+                   (const uint8_t *)&w[3], true, out);
+}
+
+static void half_begin(VpRec *r)
+{
+    r->add_cmd(r->cmd, r->pool, HALF_CMD_OFF + r->recordings * HALF_CMD_SIZE, HALF_CMD_SIZE);
+    r->recordings++;
+    r->begin(r->cmd);
+}
+
+static bool half_run(VpRec *r)
+{
+    uint64_t h = r->end(r->cmd);
+    if (!h) {
+        return false;
+    }
+    r->submit(r->queue, 1, &h);
+    r->fence(r->queue, r->sync, 0, 1);
+    r->flush(r->queue);
+    int wr = r->wait(r->sync, 2000000000ull);
+    r->invalidate(r->pool, 0, HALF_CMD_OFF);
+    return wr == NVN_SYNC_ALREADY_SIGNALED || wr == NVN_SYNC_CONDITION_SATISFIED;
+}
+
+static bool half_flat(const uint8_t *p, uint32_t w, uint32_t x0, uint32_t x1, uint32_t *got)
+{
+    const uint32_t want = HALF_PUT_WORD;
+    for (uint32_t y = x0; y < x1; y++) {
+        for (uint32_t x = x0; x < x1; x++) {
+            const uint8_t *g = p + ((uint64_t)y * w + x) * 4;
+            if (!o2n_half_close(g, (const uint8_t *)&want)) {
+                memcpy(got, g, 4);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static bool half_test(void *dev, void *queue, void *sync, const char **step, uint32_t *got,
+                      const char **cstep, uint32_t *cgot, bool *copies)
+{
+    FN(nvnMemoryPoolBuilderSetDefaults, void, void *);
+    FN(nvnMemoryPoolBuilderSetDevice, void, void *, void *);
+    FN(nvnMemoryPoolBuilderSetFlags, void, void *, int);
+    FN(nvnMemoryPoolBuilderSetStorage, void, void *, void *, size_t);
+    FN(nvnMemoryPoolInitialize, bool, void *, const void *);
+    FN(nvnMemoryPoolFinalize, void, void *);
+    FN(nvnMemoryPoolGetBufferAddress, uint64_t, const void *);
+    FN(nvnMemoryPoolInvalidateMappedRange, void, void *, int64_t, size_t);
+    FN(nvnQueueSubmitCommands, void, void *, int, const uint64_t *);
+    FN(nvnQueueFenceSync, void, void *, void *, int, int);
+    FN(nvnQueueFlush, void, void *);
+    FN(nvnSyncWait, int, const void *, uint64_t);
+    FN(nvnCommandBufferInitialize, bool, void *, void *);
+    FN(nvnCommandBufferFinalize, void, void *);
+    FN(nvnCommandBufferAddCommandMemory, void, void *, const void *, int64_t, size_t);
+    FN(nvnCommandBufferAddControlMemory, void, void *, void *, size_t);
+    FN(nvnCommandBufferBeginRecording, void, void *);
+    FN(nvnCommandBufferEndRecording, uint64_t, void *);
+    FN(nvnCommandBufferCopyTextureToTexture, void, void *, const void *, const void *,
+       const NvnCopyRegion *, const void *, const void *, const NvnCopyRegion *, int);
+    FN(nvnCommandBufferCopyTextureToBuffer, void, void *, const void *, const void *,
+       const NvnCopyRegion *, uint64_t, int);
+    FN(nvnCommandBufferCopyBufferToTexture, void, void *, uint64_t, const void *, const void *,
+       const NvnCopyRegion *, int);
+    FN(nvnTextureBuilderSetDefaults, void, void *);
+    FN(nvnTextureBuilderSetDevice, void, void *, void *);
+    FN(nvnTextureBuilderSetFormat, void, void *, int);
+    FN(nvnTextureBuilderSetSize2D, void, void *, int, int);
+    FN(nvnTextureBuilderSetLevels, void, void *, int);
+    FN(nvnTextureBuilderSetPackagedTextureLayout, void, void *, const uint8_t *);
+    FN(nvnTextureBuilderSetStorage, void, void *, const void *, int64_t);
+    FN(nvnTextureInitialize, bool, void *, const void *);
+    FN(nvnTextureFinalize, void, void *);
+    FN(nvnTextureGetWidth, int, const void *);
+    FN(nvnTextureGetHeight, int, const void *);
+    FN(nvnTextureGetStorageSize, int, const void *);
+
+    static Blob pa, pb, pr, poolb, ta, tb, texb, cmd;
+    static const uint8_t layout[8] = {4, 0, 0, 0, 0, 0, 0, 0};
+    bool ok = false, side = false, have_pa = false, have_pb = false, have_pr = false,
+         have_ta = false, have_tb = false, have_cmd = false;
+    uint8_t *heap = NULL;
+    void *ctl = malloc(CTL_SIZE);
+    uint64_t a = g_o2n_gate.lazy_side ? g_o2n_gate.lazy_side + HALF_AT : 0;
+    *got = *cgot = 0;
+    *copies = false;
+    *step = "memory";
+    *cstep = "not run";
+    if (!ctl) {
+        goto out;
+    }
+    if (a && o2n_commit_svc_map(a, HALF_ALL) == 0) {
+        side = true;
+    } else {
+        heap = memalign(0x10000, HALF_ALL);
+        a = (uint64_t)(uintptr_t)heap;
+    }
+    if (!a) {
+        goto out;
+    }
+    uint8_t *m = (uint8_t *)(uintptr_t)a;
+    bool drop = o2n_nvn_may_drop(a);
+    half_src(m);
+    memset(m + HALF_TEX_BYTES, 0, HALF_B_BYTES + HALF_R_BYTES);
+    armDCacheFlush(m, HALF_ALL);
+
+    *step = "pools";
+    nvnMemoryPoolBuilderSetDefaults(&poolb);
+    nvnMemoryPoolBuilderSetDevice(&poolb, dev);
+    nvnMemoryPoolBuilderSetFlags(&poolb,
+                                 NVN_POOL_CPU_CACHED | NVN_POOL_GPU_CACHED | NVN_POOL_SHADER_CODE);
+    nvnMemoryPoolBuilderSetStorage(&poolb, m, HALF_TEX_BYTES);
+    if (!(have_pa = nvnMemoryPoolInitialize(&pa, &poolb))) {
+        goto out;
+    }
+    nvnMemoryPoolBuilderSetFlags(&poolb, NVN_POOL_CPU_CACHED | NVN_POOL_GPU_CACHED);
+    nvnMemoryPoolBuilderSetStorage(&poolb, m + HALF_TEX_BYTES, HALF_B_BYTES);
+    if (!(have_pb = nvnMemoryPoolInitialize(&pb, &poolb))) {
+        goto out;
+    }
+    nvnMemoryPoolBuilderSetStorage(&poolb, m + HALF_R_OFF, HALF_R_BYTES);
+    if (!(have_pr = nvnMemoryPoolInitialize(&pr, &poolb))) {
+        goto out;
+    }
+
+    *step = "a 2048x2048 texture kept at half size";
+    nvnTextureBuilderSetDefaults(&texb);
+    nvnTextureBuilderSetDevice(&texb, dev);
+    nvnTextureBuilderSetFormat(&texb, 0x9C);
+    nvnTextureBuilderSetSize2D(&texb, HALF_W, HALF_W);
+    nvnTextureBuilderSetLevels(&texb, 1);
+    nvnTextureBuilderSetPackagedTextureLayout(&texb, layout);
+    nvnTextureBuilderSetStorage(&texb, &pa, 0);
+    __atomic_store_n(&g_nvn_half_test, 3, __ATOMIC_RELEASE);
+    have_ta = nvnTextureInitialize(&ta, &texb);
+    __atomic_store_n(&g_nvn_half_test, 0, __ATOMIC_RELEASE);
+    const NvnTexHost *ah = have_ta ? nvn_tex_host(((const NvnTex *)&ta)->slot) : NULL;
+    *got = ah ? ah->half : 0xFFu;
+    if (!ah || ah->half != 2) {
+        goto out;
+    }
+    *step = "the game still sees 2048x2048 and its storage size";
+    *got = (uint32_t)nvnTextureGetWidth(&ta);
+    if (nvnTextureGetWidth(&ta) != (int)HALF_W || nvnTextureGetHeight(&ta) != (int)HALF_W ||
+        nvnTextureGetStorageSize(&ta) != (int)HALF_TEX_BYTES) {
+        goto out;
+    }
+    if (drop) {
+        *step = "its storage given back";
+        uint64_t out_bytes = o2n_gb_out(&g_o2n_gb, a, HALF_TEX_BYTES);
+        *got = (uint32_t)(out_bytes >> 10);
+        if (out_bytes != HALF_TEX_BYTES) {
+            goto out;
+        }
+    } else {
+        *step = "no GPU block over its storage";
+        MemoryInfo mi;
+        u32 pi;
+        if (R_FAILED(svcQueryMemory(&mi, &pi, a)) || (mi.attr & MemAttr_IsDeviceMapped)) {
+            *got = mi.attr;
+            goto out;
+        }
+    }
+
+    *step = "the copy's texture";
+    nvnTextureBuilderSetSize2D(&texb, HALF_B_W, HALF_B_W);
+    nvnTextureBuilderSetPackagedTextureLayout(&texb, NULL);
+    nvnTextureBuilderSetStorage(&texb, &pb, 0);
+    if (!(have_tb = nvnTextureInitialize(&tb, &texb))) {
+        goto out;
+    }
+    *step = "command buffer";
+    uint64_t rb = nvnMemoryPoolGetBufferAddress(&pr);
+    if (!rb || !(have_cmd = nvnCommandBufferInitialize(&cmd, dev))) {
+        goto out;
+    }
+    nvnCommandBufferAddControlMemory(&cmd, ctl, CTL_SIZE);
+    VpRec r = {queue,
+               sync,
+               &pr,
+               &cmd,
+               m + HALF_R_OFF,
+               0,
+               nvnCommandBufferAddCommandMemory,
+               nvnCommandBufferBeginRecording,
+               nvnCommandBufferEndRecording,
+               nvnQueueSubmitCommands,
+               nvnQueueFenceSync,
+               nvnQueueFlush,
+               nvnSyncWait,
+               nvnMemoryPoolInvalidateMappedRange};
+    const NvnCopyRegion whole = {0, 0, 0, HALF_W, HALF_W, 1};
+    const NvnCopyRegion half = {0, 0, 0, HALF_B_W, HALF_B_W, 1};
+    *step = "a GPU copy of the half image";
+    half_begin(&r);
+    nvnCommandBufferCopyTextureToTexture(&cmd, &ta, NULL, &whole, &tb, NULL, &half, 0);
+    if (!half_run(&r)) {
+        goto out;
+    }
+    *step = "the half image holds the 2x2 averages";
+    for (uint32_t b = 0; b < HALF_B_W / HALF_BAND; b++) {
+        const NvnCopyRegion band = {0, (int32_t)(b * HALF_BAND), 0, HALF_B_W, HALF_BAND, 1};
+        half_begin(&r);
+        nvnCommandBufferCopyTextureToBuffer(&cmd, &tb, NULL, &band, rb, 0);
+        if (!half_run(&r)) {
+            goto out;
+        }
+        for (uint32_t y = 0; y < HALF_BAND; y++) {
+            for (uint32_t x = 0; x < HALF_B_W; x++) {
+                uint8_t want[4];
+                const uint8_t *g = r.mem + ((uint64_t)y * HALF_B_W + x) * 4;
+                half_want(x, b * HALF_BAND + y, want);
+                if (!o2n_half_close(g, want)) {
+                    memcpy(got, g, 4);
+                    goto out;
+                }
+            }
+        }
+    }
+    *step = drop ? "done, its storage given back" : "done, its storage not given back here";
+    ok = true;
+
+    __atomic_store_n(&g_nvn_half_copies, 3, __ATOMIC_RELEASE);
+    *cstep = "a buffer-to-texture copy into it";
+    uint32_t *put = (uint32_t *)(void *)r.mem;
+    for (uint32_t i = 0; i < HALF_PUT_W * HALF_PUT_W; i++) {
+        put[i] = HALF_PUT_WORD;
+    }
+    armDCacheFlush(put, HALF_PUT_W * HALF_PUT_W * 4);
+    const NvnCopyRegion at = {HALF_PUT, HALF_PUT, 0, HALF_PUT_W, HALF_PUT_W, 1};
+    half_begin(&r);
+    nvnCommandBufferCopyBufferToTexture(&cmd, rb, &ta, NULL, &at, 0);
+    if (!half_run(&r)) {
+        goto copies_out;
+    }
+    *cstep = "the half image after it";
+    half_begin(&r);
+    nvnCommandBufferCopyTextureToTexture(&cmd, &ta, NULL, &whole, &tb, NULL, &half, 0);
+    if (!half_run(&r)) {
+        goto copies_out;
+    }
+    const NvnCopyRegion hat = {HALF_PUT / 2, HALF_PUT / 2, 0, HALF_PUT_W / 2, HALF_PUT_W / 2, 1};
+    half_begin(&r);
+    nvnCommandBufferCopyTextureToBuffer(&cmd, &tb, NULL, &hat, rb + (256u << 10), 0);
+    if (!half_run(&r) || !half_flat(r.mem + (256u << 10), HALF_PUT_W / 2, 0, HALF_PUT_W / 2,
+                                    cgot)) {
+        goto copies_out;
+    }
+    *cstep = "a texture-to-buffer copy out of it";
+    half_begin(&r);
+    nvnCommandBufferCopyTextureToBuffer(&cmd, &ta, NULL, &at, rb + (512u << 10), 0);
+    if (!half_run(&r) || !half_flat(r.mem + (512u << 10), HALF_PUT_W, 2, HALF_PUT_W - 2, cgot)) {
+        goto copies_out;
+    }
+    *cstep = "done";
+    *copies = true;
+copies_out:
+    __atomic_store_n(&g_nvn_half_copies, 0, __ATOMIC_RELEASE);
+out:
+    __atomic_store_n(&g_nvn_half_test, 0, __ATOMIC_RELEASE);
+    if (have_cmd) {
+        nvnCommandBufferFinalize(&cmd);
+    }
+    if (have_tb) {
+        nvnTextureFinalize(&tb);
+    }
+    if (have_ta) {
+        nvnTextureFinalize(&ta);
+    }
+    if (have_pr) {
+        nvnMemoryPoolFinalize(&pr);
+    }
+    if (have_pb) {
+        nvnMemoryPoolFinalize(&pb);
+    }
+    if (have_pa) {
+        nvnMemoryPoolFinalize(&pa);
+    }
+    if (side) {
+        const O2nGbOps ops = {o2n_commit_svc_unmap, o2n_commit_svc_map, o2n_safe_all_zero};
+        if (o2n_gb_back(&g_o2n_gb, a, HALF_ALL, &ops) != 0 ||
+            o2n_commit_svc_unmap(a, HALF_ALL) != 0) {
+            O2N_ERR("NVN self-test: giving the side range's %u MiB back failed", HALF_ALL >> 20);
+        }
+        (void)o2n_gb_forget(&g_o2n_gb, a, HALF_ALL);
+    }
+    free(heap);
+    free(ctl);
     return ok;
 }
 
@@ -2788,6 +3126,32 @@ static bool run(uint32_t *pixel)
         /* After both runs: each sets the verdict to 0 when it ends. */
         __atomic_store_n(&g_nvn_cut_cpu_test, ccpu ? 1 : 2, __ATOMIC_RELEASE);
         __atomic_store_n(&g_nvn_cut_test, cok ? 1 : 2, __ATOMIC_RELEASE);
+    }
+    if (o2n_nvn_texture_half()) {
+        const char *hstep = "start", *hcstep = "not run";
+        uint32_t hgot = 0, hcgot = 0;
+        bool hcopies = false;
+        bool hok = half_test(&dev, &queue, &sync, &hstep, &hgot, &hcstep, &hcgot, &hcopies);
+        __atomic_store_n(&g_nvn_half_copies, hok && hcopies ? 1 : 2, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_nvn_half_test, hok ? 1 : 2, __ATOMIC_RELEASE);
+        if (hok) {
+            O2N_INFO("NVN self-test: textures kept at half size work (texture_half_unmipped: a "
+                     "2048x2048 texture of Switch 2 tiled data reads as its 2x2 averages at "
+                     "1024x1024; %s)",
+                     hstep);
+        } else {
+            O2N_ERR("NVN self-test: textures kept at half size FAILED at \"%s\" (0x%08x); "
+                    "texture_half_unmipped stays off for this run",
+                    hstep, hgot);
+        }
+        if (hok && hcopies) {
+            O2N_INFO("NVN self-test: copies into and out of a texture kept at half size work "
+                     "(scaled through a full-size image)");
+        } else if (hok) {
+            O2N_ERR("NVN self-test: copies into and out of a texture kept at half size FAILED at "
+                    "\"%s\" (0x%08x); such copies are skipped",
+                    hcstep, hcgot);
+        }
     }
     if (g_o2n_gfx.diagnostics) {
         const char *rstep = "start";

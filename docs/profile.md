@@ -72,7 +72,14 @@ Everything else goes to the console in `game.ini` (`sdftp.py push-ini`, no
 new title needed). A key `sdftp.py` does not know stops the write, so none
 is left out:
 
-- memory: `memory = lazy | real`, `lazy_heap_mib`, `lazy_chunk_kib`;
+- memory: `memory = lazy | real`, `lazy_heap_mib`, `lazy_chunk_kib`,
+  `read_low_memory_mib` (0 to 1024, default 0: under this many MiB free, a
+  read of 128 KiB or more of the game's files waits up to half a second for
+  the game to free memory), `texture_half_unmipped = on | off` (default
+  `off`: 2D color textures of one level, 8 bits a channel and 2048 pixels or
+  more on their longer side, that the game fills in a shader-code pool
+  before it makes them, are kept at half size; the game still sees the full
+  size, and a boot self-test turns it off for the run if it fails);
 - settings defaults: `render`, `dynamic_floor`, `texture_size`,
   `performance_profile` and the like, as in `config/settings.ini.example`;
 - patches, options, scene sizes, shader swaps and GPU switches.

@@ -29,6 +29,7 @@
 #include "o2n/config.h"
 #include "o2n/freekeep.h"
 #include "o2n/gfx.h"
+#include "o2n/giveback.h"
 #include "o2n/fpsblock.h"
 #include "o2n/log.h"
 #include "o2n/nvn_cmd.h"
@@ -2665,10 +2666,27 @@ static uint32_t nocpu_convert(const NvnTex *t, uint64_t skip, uint64_t size)
     return id;
 }
 
+uint32_t g_nvn_half_written;
+
+static void half_write(const NvnTex *t, const char *how)
+{
+    const NvnTexHost *h = t && t->magic == NVN_TEX_MAGIC ? nvn_tex_host(t->slot) : NULL;
+    if (!h || h->half != 1) {
+        return;
+    }
+    if (__atomic_fetch_add(&g_nvn_half_written, 1, __ATOMIC_RELAXED) == 0) {
+        O2N_INFO("NVN: texture %u (%dx%d, format 0x%x), kept at half size "
+                 "(texture_half_unmipped), is written by %s after its storage was given back: "
+                 "the write goes to the half image",
+                 t->slot, t->width, t->height, t->format, how);
+    }
+}
+
 /* A texture-targeted write (CopyBufferToTexture, CopyTextureToTexture,
    WriteTexels): the GPU or the runtime tiles that data itself. */
 static void pkg_tex_write(const NvnTex *t, const char *how)
 {
+    half_write(t, how);
     raw_drop(t, true);
     nocpu_pend_tex_gone(t, true);
     if (!t || !pkg_watched(t)) {
@@ -4081,6 +4099,121 @@ static uint32_t tex_cut(const NvnTex *t, const DkImageLayout *full, uint64_t *sk
     return k;
 }
 
+static bool g_tex_half;
+uint8_t g_nvn_half_test;
+uint64_t g_nvn_half_ticks;
+
+void o2n_nvn_set_texture_half(bool on)
+{
+    if (on) {
+        o2n_half_init();
+    }
+    g_tex_half = on;
+}
+
+bool o2n_nvn_texture_half(void)
+{
+    return g_tex_half;
+}
+
+bool o2n_nvn_half_pick(const NvnTex *t, uint32_t pool_flags, O2nHalf *p)
+{
+    O2nHalfAsk a = {
+        .target = t->target,
+        .levels = (uint32_t)(t->levels > 0 ? t->levels : 0),
+        .samples = (uint32_t)(t->samples > 0 ? t->samples : 0),
+        .format = t->format,
+        .flags = t->flags,
+        .width = (uint32_t)(t->width > 0 ? t->width : 0),
+        .height = (uint32_t)(t->height > 0 ? t->height : 0),
+        .pool_flags = pool_flags,
+        .tile_h = t->layout[0] & 0xFu,
+        .has_layout = t->has_layout,
+        .layout1 = t->layout[1],
+    };
+    return !t->cut && o2n_half_pick(&a, p);
+}
+
+void o2n_nvn_half_tex(const NvnTex *t, const O2nHalf *p, NvnTex *half)
+{
+    o2n_memcpy(half, t, sizeof(*half));
+    half->width = (int32_t)(p->width / 2);
+    half->height = (int32_t)(p->height / 2);
+    half->levels = 1;
+    half->cut = 0;
+    half->has_layout = 1;
+    half->layout[0] = (uint8_t)((t->layout[0] & 0xF0u) | p->dst_tile_h);
+    half->layout[1] = 0;
+}
+
+static bool half_raw_seen(const NvnPool *p, uint64_t off, uint64_t n)
+{
+    const uint8_t *s = p->mem + off;
+    uint64_t cpu = (uint64_t)(uintptr_t)s, room = p->size - off;
+    bool seen = false;
+    o2n_spin_lock(&g_raw_lock);
+    for (uint32_t i = 0; i < g_raw_n && !seen; i++) {
+        seen = g_raw[i].pool_slot == p->slot && g_raw[i].base < off + n && g_raw[i].end > off;
+    }
+    for (uint32_t k = 0, h0 = raw_init_hash(cpu); k < RAW_INIT_WAYS && !seen; k++) {
+        const RawInit *r = &g_raw_init[(h0 + k) & (RAW_INIT_MAX - 1)];
+        seen = r->cpu == cpu && r->size <= room && r->skip < r->size &&
+               raw_holds(s + r->skip, r->size - r->skip, &r->mark, true);
+    }
+    o2n_spin_unlock(&g_raw_lock);
+    return seen;
+}
+
+static uint64_t tex_half(const NvnTex *t)
+{
+    uint8_t test = __atomic_load_n(&g_nvn_half_test, __ATOMIC_ACQUIRE);
+    const NvnPool *p = t->pool;
+    O2nHalf h;
+    DkImageLayout l;
+    if ((test != 3 && (test != 1 || !g_tex_half)) || !p || p->magic != NVN_POOL_MAGIC ||
+        !p->mem || t->off < 0 || (t->off & 511) || !o2n_nvn_half_pick(t, p->flags, &h) ||
+        !o2n_nvn_layout(t, &l)) {
+        return 0;
+    }
+    uint64_t off = (uint64_t)t->off, n = dkImageLayoutGetSize(&l);
+    if (n != o2n_half_src_bytes(&h) || off + n > p->size || o2n_nvn_pool_cpu_cached(p->flags) ||
+        ((p->flags & NVN_POOL_CPU_CACHED) && __atomic_load_n(&g_cached_left, __ATOMIC_RELAXED))) {
+        return 0;
+    }
+    const uint8_t *s = p->mem + off;
+    uint64_t a = (uint64_t)(uintptr_t)s;
+    if (test != 3) {
+        const O2nCommit *c = &g_o2n_commit;
+        uint64_t chunk = o2n_commit_inside(c, a) ? 1ull << c->shift : O2N_GB_CHUNK;
+        if (!o2n_nvn_may_drop(a) || o2n_half_whole(a, n, chunk) < n / 2) {
+            return 0;
+        }
+    }
+    for (uint64_t o = 0; o < n; o += O2N_GB_CHUNK) {
+        if (!page_mapped(s + o)) {
+            return 0;
+        }
+    }
+    if (!page_mapped(s + n - 1) || !pkg_sig(s, n) || half_raw_seen(p, off, n)) {
+        return 0;
+    }
+    NvnCall c = {.op = NC_TEX_HALF, .a = {0, o2n_half_dst_bytes(&h)}};
+    if (rpc(&c) != 0 || !c.a[1] || !c.a[2]) {
+        return 0;
+    }
+    uint64_t t0 = armGetSystemTick();
+    o2n_half_fill(s, (uint8_t *)(uintptr_t)c.a[2], &h);
+    __asm__ volatile("dsb sy" ::: "memory");
+    __atomic_add_fetch(&g_nvn_half_ticks, armGetSystemTick() - t0, __ATOMIC_RELAXED);
+    return c.a[1];
+}
+
+static void tex_half_back(uint64_t mb)
+{
+    NvnCall c = {.op = NC_TEX_HALF, .a = {1, mb}};
+    (void)rpc(&c);
+}
+
 /* The game's return addresses above this entry's own (its frame records:
    the x29 chain), up to n; 0 where the chain leaves the stack. fp: the
    entry's __builtin_frame_address(0). The census names a texture's maker
@@ -4145,15 +4278,23 @@ static bool nvnTextureInitialize(NvnTex *t, const NvnTexBuilder *b)
             }
         }
     }
+    uint64_t hmb = live && !nocpu && !rec.cut ? tex_half(&rec) : 0;
     uint64_t up[NVN_TEX_CALLERS] = {0};
     game_callers(__builtin_frame_address(0), up, NVN_TEX_CALLERS);
     NvnCall c = {.op = NC_TEX_INIT,
-                 .a = {0, 0, 0, (uint64_t)(uintptr_t)__builtin_return_address(0)},
+                 .a = {0, 0, 0, (uint64_t)(uintptr_t)__builtin_return_address(0), hmb, 0},
                  .p = {&rec, up}};
     if (rpc(&c) != 0) {
+        if (hmb) {
+            tex_half_back(hmb);
+        }
         nocpu_pend_bind(pend, 0);
         o2n_memset(t, 0, sizeof(*t));
         return false;
+    }
+    bool halved = hmb && c.a[5] == 1;
+    if (hmb && !halved) {
+        tex_half_back(hmb);
     }
     rec.magic = NVN_TEX_MAGIC;
     rec.slot = (uint32_t)c.a[0];
@@ -4161,6 +4302,9 @@ static bool nvnTextureInitialize(NvnTex *t, const NvnTexBuilder *b)
     rec.storage_size = c.a[1];
     rec.gpu = c.a[2];
     o2n_memcpy(t, &rec, sizeof(rec));
+    if (halved) {
+        return true;
+    }
     /* Converted first, so the watch keeps the converted bytes as its
        reference. */
     bool watched = pkg_watched(&rec);
@@ -4381,6 +4525,10 @@ static bool bl_tex(const NvnTex *t, const NvnView *v, const NvnCopyRegion *r, Bl
     NvnTexHost *th = nvn_tex_host(t->slot);
     *why = "no deko3d image";
     if (!th || !th->ok || th->buffer) {
+        return false;
+    }
+    *why = "it is kept at half size (texture_half_unmipped)";
+    if (th->half) {
         return false;
     }
     *o = (BlTex){th, t->pool->mem + t->off, b, w * b, h};
@@ -6911,8 +7059,10 @@ static void nvnCommandBufferSetRenderTargets(O2nNvnCmd *c, int n, const NvnTex *
     }
     r->ncolor = (uint32_t)n;
     r->reserved = 0;
+    half_write(dt, "a render target bind");
     raw_drop(dt, true);
     for (int i = 0; i < n && ct; i++) {
+        half_write(ct[i], "a render target bind");
         raw_drop(ct[i], true);
     }
     target(&r->depth, dt, dv);

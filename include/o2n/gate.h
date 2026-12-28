@@ -270,6 +270,8 @@ extern O2nGatePhys g_o2n_gate_phys;
 /* A status line about them (supervisor), when something changed since the
    last one or final; nothing before the game's first map. */
 void o2n_gate_phys_status(bool final);
+#define O2N_GATE_MAP_SITES_BRIEF 8u
+void o2n_gate_map_sites_report(uint32_t shown);
 
 /* Switches the game's heap to lazy memory (launcher thread, before entry). */
 void o2n_gate_lazy_setup(uint64_t base, uint64_t b, uint64_t cap, uint64_t heap,

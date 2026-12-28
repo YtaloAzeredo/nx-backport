@@ -460,10 +460,6 @@ typedef struct {
        keeps read ahead (nvn_dk.c); 0 is its own 8 MiB in at most 512
        entries. */
     uint32_t shader_prefetch_mib;
-    /* read_low_memory_mib (0..1024, default 0): under this much free memory
-       in the process, a read of the game's files of 128 KiB or more waits
-       (up to half a second, o2n/romfs_io.h) for the game to free what it
-       read before. 0: reads never wait. A bad value sets mem_bad_line. */
     uint32_t read_low_memory_mib;
     /* reclaim_urgent_below_mib (0..1024, default 0): under this free, a
        reclaim pass no thread waits for runs in the urgent form; 0: only a
@@ -696,6 +692,8 @@ typedef struct {
        texture_size_bad_line; the boot refuses. */
     uint32_t texture_size;
     uint32_t texture_size_bad_line;
+    bool texture_half_unmipped;
+    uint32_t texture_half_bad_line;
     /* ram_compression = on | off: the RAM compression setting's default for
        this game (off without the line; an invalid one counts as off and
        sets mem_bad_line). */

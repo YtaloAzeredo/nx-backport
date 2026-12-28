@@ -48,6 +48,7 @@
 #include "o2n/upscale.h"
 #include "o2n/romfs_io.h"
 #include "o2n/stall.h"
+#include "o2n/texhalf.h"
 #include "o2n/ubo_sbuf.h"
 #include "o2n/ubo_tex.h"
 #include "o2n/util.h"
@@ -1675,6 +1676,10 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         FAIL("%s line %u: texture_size must be full, 2048, 1024, 512, 256 or 128",
              O2N_GAME_INFO_NAME, gi->texture_size_bad_line);
     }
+    if (gi->texture_half_bad_line) {
+        FAIL("%s line %u: texture_half_unmipped must be on or off", O2N_GAME_INFO_NAME,
+             gi->texture_half_bad_line);
+    }
     if (gi->render_bad_line) {
         FAIL("%s line %u: render must be <width>x<height>, each 16 to 4096", O2N_GAME_INFO_NAME,
              gi->render_bad_line);
@@ -2881,6 +2886,14 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         O2N_INFO("settings: textures with mip levels are drawn at most %u pixels on a side "
                  "(texture_size); the memory of their larger levels is given back",
                  cfg->texture_size);
+    }
+    o2n_nvn_set_texture_half(gi->texture_half_unmipped);
+    if (gi->texture_half_unmipped) {
+        O2N_INFO("%s: 2D textures of one level of 8-bit colour, %u pixels or more on a side, "
+                 "that the game fills before it makes them are kept at half size once the boot "
+                 "self-test passes; the memory of their full size is given back "
+                 "(texture_half_unmipped)",
+                 O2N_GAME_INFO_NAME, O2N_HALF_SIDE);
     }
     if (aniso) {
         O2N_INFO("%s: samplers get at most %ux anisotropic filtering (gpu_max_anisotropy%s%s)",
