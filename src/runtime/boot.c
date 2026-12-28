@@ -31,6 +31,7 @@
 #include "o2n/layout.h"
 #include "o2n/loader.h"
 #include "o2n/lockspin.h"
+#include "o2n/mapsite.h"
 #include "o2n/nvn_cmd.h"
 #include "o2n/nvn_fmt.h"
 #include "o2n/log.h"
@@ -39,6 +40,7 @@
 #include "o2n/npdm.h"
 #include "o2n/nso.h"
 #include "o2n/rewrite.h"
+#include "o2n/s2audio.h"
 #include "o2n/s2only.h"
 #include "o2n/spinsleep.h"
 #include "o2n/nro.h"
@@ -1479,6 +1481,21 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         o2n_logfile_close();
         return -1;
     }
+    if (o2n_s2audio_selftest(err, errsz) != 0) {
+        o2n_summary_write("Self-test failed; see last.log.");
+        o2n_logfile_close();
+        return -1;
+    }
+    if (o2n_nvn_scratch_selftest(err, errsz) != 0) {
+        o2n_summary_write("Self-test failed; see last.log.");
+        o2n_logfile_close();
+        return -1;
+    }
+    if (o2n_mapsite_selftest(err, errsz) != 0) {
+        o2n_summary_write("Self-test failed; see last.log.");
+        o2n_logfile_close();
+        return -1;
+    }
     if (cfg->boot_stop == O2N_STOP_SELFTEST) {
         o2n_summary_write("Self-test passed (boot_stop = selftest).");
         o2n_logfile_close();
@@ -2072,6 +2089,11 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                               find_sym(O2N_S2_NIFM_CONVERT_V1, false)};
             o2n_s2_nifm_set_sdk(&nifm);
             o2n_gfx_set_attach_event(find_sym(O2N_SDK_ATTACH_EVENT, false));
+            uint64_t audio[O2N_S2AUDIO_SDK_COUNT];
+            for (uint32_t k = 0; k < O2N_S2AUDIO_SDK_COUNT; k++) {
+                audio[k] = find_sym(g_o2n_s2audio_sdk_names[k], false);
+            }
+            o2n_s2audio_set_sdk(audio);
         }
         /* Graphics hooks: after the rewrite, so they replace whatever it put
            at a function's first instruction. The graphics table's stops for

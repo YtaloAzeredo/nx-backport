@@ -10,8 +10,10 @@ Everything from the title's start to the game's stop.
 | `layout.c` | Arena layout: modules in load order, each with its patch area right below it |
 | `loader.c` | Own process handle, heap sizing, permissions, unmapping |
 | `gate.c`, `gate_asm.s` | SVC gate: trampoline, dispatcher, real-SVC table, game entry |
+| `mapsite.c`, `mapsite_selftest.c` | The game's own memory maps summed by the call chain that asked for them, and their boot self-test |
 | `ipc.c`, `iface.c` | Service trace, Switch 2 command handling, local objects and their tables |
 | `s2only.c` | Hooks for Switch 2-only SDK features (no guest, no sensor, no GameChat, no hardware Opus manager) |
+| `s2audio.c`, `s2audio_selftest.c` | `nn::audio` output streams played through the SDK's AudioOut (Switch 1 audout), and their boot self-test |
 | `crash.c` | CPU exception handler for every thread |
 | `logfile.c` | Drains the log ring to the SD card |
 | `stall.c` | Stall report: thread registers and call chains when the game stops presenting |
@@ -27,6 +29,7 @@ Everything from the title's start to the game's stop.
 | `nvn_vpool.c` | NVN virtual memory pools: GPU ranges, page mappings, textures in them |
 | `nvn_selftest.c`, `nvn_cstest.c` | NVN self-test and console compute shader tests |
 | `nvn_info_selftest.c` | Boot self-test of the NVN device limits the runtime answers (texture sizes, layers) |
+| `nvn_scratch_selftest.c` | Boot self-test of the first GPU queue's scratch per warp for the shader pack's needs |
 | `frame_history.c`, `frame_history_selftest.c` | `nn::vi::ListFrameHistory` answers from the runtime's last 8 presents, and their boot self-test |
 | `saltynx.c` | Frame rate and resolutions for SaltyNX overlays: finds the NX-FPS block, updates it at each present |
 | `movie.c`, `movie_vpx.c` | The SDK's movie decoder, taken over: methods and the libvpx worker |

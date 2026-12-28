@@ -182,6 +182,8 @@ void o2n_nvn_set_game_dir(const char *dir);
 const char *o2n_nvn_game_dir(void);
 /* The NVN layer's boot self-test (launcher thread, graphics service up). */
 void o2n_nvn_selftest(void);
+uint32_t o2n_nvn_queue_scratch(uint32_t packs, uint32_t need);
+int o2n_nvn_scratch_selftest(char *err, size_t errsz);
 /* Opens the clock sessions the frame pacing summaries read (clkrst). At
    boot, while the runtime's sm session is open; logs the clocks. */
 void o2n_nvn_clocks_open(void);

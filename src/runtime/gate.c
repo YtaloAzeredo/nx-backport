@@ -21,6 +21,7 @@
 #include "o2n/giveback.h"
 #include "o2n/spin.h"
 #include "o2n/lockspin.h"
+#include "o2n/mapsite.h"
 #include "o2n/util.h"
 
 #define RC_NOT_IMPLEMENTED 0x4201u /* kernel NotImplemented */
@@ -369,7 +370,7 @@ void o2n_gate_park(void)
 
 void o2n_gate_log_backtrace(int level, uint64_t fp)
 {
-    for (int depth = 0; depth < 12 && fp && !(fp & 0xF); depth++) {
+    for (int depth = 0; depth < 24 && fp && !(fp & 0xF); depth++) {
         if (!o2n_gate_readable(fp, 16)) {
             break;
         }
@@ -1417,6 +1418,8 @@ static uint32_t g_phys_fail_logged, g_phys_big_logged, g_phys_oom_logged;
 #define PHYS_BIG_MAP (32ull << 20) /* maps this large are logged, the first ones */
 #define PHYS_BIG_LOGGED 24u
 #define PHYS_FAIL_LOGGED 8u /* then every 64th failure */
+#define MAP_SITES_SHOWN 32u
+static O2nMapSites g_map_sites;
 #define PHYS_QUERY_MAX 256u
 
 /* Bytes of [addr, addr + size) the kernel has mapped (any state but free);
@@ -1449,9 +1452,76 @@ static void phys_free_mib(uint64_t *free_mib)
     *free_mib = (total > used ? total - used : 0) >> 20;
 }
 
+static uint32_t map_chain(uint64_t first, uint64_t game_fp, uint64_t *at)
+{
+    uint32_t d = 0;
+    at[d++] = first;
+    MemoryInfo mi;
+    u32 pi;
+    if (!game_fp || (game_fp & 0xF) || R_FAILED(svcQueryMemory(&mi, &pi, game_fp)) ||
+        (mi.perm & Perm_R) != Perm_R || mi.type == 0) {
+        return d;
+    }
+    uint64_t end = mi.addr + mi.size, fp = game_fp;
+    while (d < O2N_MAPSITE_DEPTH && fp >= mi.addr && fp + 16 <= end && !(fp & 0xF)) {
+        const volatile uint64_t *fr = (const volatile uint64_t *)(uintptr_t)fp;
+        uint64_t ret = fr[1], next = fr[0];
+        if (!ret) {
+            break;
+        }
+        at[d++] = ret;
+        if (next <= fp) {
+            break;
+        }
+        fp = next;
+    }
+    return d;
+}
+
+static void map_sites_report(void)
+{
+    const O2nMapSites *t = &g_map_sites;
+    uint64_t chains = 0, bytes = __atomic_load_n(&t->other_bytes, __ATOMIC_RELAXED);
+    for (uint32_t i = 0; i < O2N_MAPSITE_SLOTS; i++) {
+        if (__atomic_load_n(&t->slot[i].ready, __ATOMIC_ACQUIRE)) {
+            chains++;
+            bytes += __atomic_load_n(&t->slot[i].bytes, __ATOMIC_RELAXED);
+        }
+    }
+    if (!bytes) {
+        return;
+    }
+    uint32_t top[MAP_SITES_SHOWN];
+    uint32_t n = o2n_mapsite_top(t, top, MAP_SITES_SHOWN);
+    O2N_INFO("game memory by caller: %lu MiB mapped in all (unmaps not taken off) from %lu call "
+             "chains, and %lu MiB in %lu maps from chains past the table's %u; the largest %u "
+             "follow",
+             (unsigned long)(bytes >> 20), (unsigned long)chains,
+             (unsigned long)(__atomic_load_n(&t->other_bytes, __ATOMIC_RELAXED) >> 20),
+             (unsigned long)__atomic_load_n(&t->other_maps, __ATOMIC_RELAXED),
+             O2N_MAPSITE_SLOTS, n);
+    for (uint32_t k = 0; k < n; k++) {
+        const O2nMapSite *s = &t->slot[top[k]];
+        char line[O2N_LOG_LONG_MAX - 64];
+        o2n_snprintf(line, sizeof(line), "game memory by caller %u: %lu KiB in %lu maps:", k + 1,
+                     (unsigned long)(__atomic_load_n(&s->bytes, __ATOMIC_RELAXED) >> 10),
+                     (unsigned long)__atomic_load_n(&s->maps, __ATOMIC_RELAXED));
+        for (uint32_t j = 0; j < s->depth; j++) {
+            char where[48], item[64];
+            o2n_gate_describe(s->at[j], where, sizeof(where));
+            o2n_snprintf(item, sizeof(item), " #%u %s", j, where);
+            if (o2n_strlcat(line, item, sizeof(line)) >= sizeof(line)) {
+                break;
+            }
+        }
+        O2N_INFO_LONG("%s", line);
+    }
+}
+
 /* MapPhysicalMemory (0x2C) or UnmapPhysicalMemory (0x2D) with arguments in:
    sends it and counts what it did. */
-static void phys_call(uint32_t n, const uint64_t *in, uint64_t *r, uint64_t site)
+static void phys_call(uint32_t n, const uint64_t *in, uint64_t *r, uint64_t site, uint64_t first,
+                      uint64_t game_fp)
 {
     O2nGatePhys *p = &g_o2n_gate_phys;
     if (n == 0x2D) {
@@ -1524,6 +1594,10 @@ static void phys_call(uint32_t n, const uint64_t *in, uint64_t *r, uint64_t site
                              : after - before;
         now = __atomic_add_fetch(&p->mapped, added, __ATOMIC_RELAXED);
         __atomic_add_fetch(&p->maps, 1, __ATOMIC_RELAXED);
+        if (added) {
+            uint64_t at[O2N_MAPSITE_DEPTH];
+            o2n_mapsite_add(&g_map_sites, at, map_chain(first, game_fp, at), added);
+        }
         uint64_t peak = __atomic_load_n(&p->peak, __ATOMIC_RELAXED);
         while (now > peak && !__atomic_compare_exchange_n(&p->peak, &peak, now, true,
                                                           __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
@@ -1581,6 +1655,9 @@ void o2n_gate_phys_status(bool final)
              failed ? ", see the first ones above" : "",
              (unsigned long)__atomic_load_n(&p->oom_waited, __ATOMIC_RELAXED),
              (unsigned long)free_mib);
+    if (final) {
+        map_sites_report();
+    }
 }
 
 /* The game sizes its heap from some pair of memory-size IDs. The first use
@@ -2144,7 +2221,7 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in)
         break;
     case 0x2C: /* MapPhysicalMemory(addr, size) */
     case 0x2D: /* UnmapPhysicalMemory(addr, size) */
-        phys_call(n, in, r, site_of(f));
+        phys_call(n, in, r, site_of(f), caller_of(f), game_fp);
         break;
     default:
         if (n >= 0x80) {

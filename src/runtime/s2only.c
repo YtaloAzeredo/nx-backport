@@ -427,8 +427,8 @@ uint32_t o2n_s2_opus_decoder_initialize(void *decoder, int rate, int channels, i
 uint32_t o2n_s2_devmgr_initialize(void)
 {
     FIRST("nn::audio::devmgr::Initialize: no Switch 2 audio device manager (auddmg:u) on a "
-          "Switch 1; the SDK's own result for it unreachable (0xa99), so no output stream opens "
-          "and the game's audio renderer output plays on");
+          "Switch 1; the SDK's own result for it unreachable (0xa99). Output streams play "
+          "through AudioOut instead");
     return O2N_S2_AUDIO_DEVMGR_UNAVAILABLE;
 }
 

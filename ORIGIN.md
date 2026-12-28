@@ -120,6 +120,33 @@ O `CHANGELOG.md` é o histórico do Ounce2NX até a 0.1.6, mantido como está.
   o `GetLatestFrameNumber` já usa (`src/runtime/frame_history.c`, hook em
   `src/runtime/gfx.c`, autoteste de boot em
   `src/runtime/frame_history_selftest.c`).
+- **Runtime, saída de som:** o original não tinha hook para os streams de
+  saída do Switch 2 (`nn::audio::OpenOutputStream` e companhia), que o SDK
+  abre pelo gerenciador de dispositivos de áudio (`auddmg:u`), ausente no
+  Switch 1. O SDK esperava para sempre no `sm`; depois que o
+  `devmgr::Initialize` passou a falhar, o Wwise ficava mudo. Agora o runtime
+  toca cada stream pelo `AudioOut` do próprio SDK, que chega ao `audout:u`
+  do Switch 1: 48 kHz, estéreo, 16 bits, em blocos de 1024 quadros na
+  memória do runtime. Amostras float ou de 16 bits, com ganho; 5.1 e 7.1 são
+  mixados para estéreo (`src/runtime/s2audio.c`, tabela em
+  `src/runtime/gfx.c`, autoteste de boot em
+  `src/runtime/s2audio_selftest.c`).
+- **Runtime, rascunho da primeira fila:** no original, um pacote de shaders
+  cujo cabeçalho diz que nenhum módulo gráfico precisa de rascunho era
+  tratado como pacote nenhum, e a primeira fila de GPU reservava o padrão
+  (0x1a000 por warp, 26 MiB no Switch 1). Agora o padrão só vale sem pacote
+  aberto; com pacote, a fila fica com o que os módulos gráficos pedem, no
+  mínimo o das outras filas (2 MiB), como o `o2n_shpack.py` já calculava. Um
+  compute que precisa de mais vai para a fila extra, como antes
+  (`o2n_nvn_queue_scratch` em `src/runtime/nvn_dk.c`, autoteste de boot em
+  `src/runtime/nvn_scratch_selftest.c`).
+- **Runtime, memória do jogo por chamador:** o original contava os
+  `MapPhysicalMemory` do jogo só no total. Agora cada mapeamento soma seus
+  bytes à cadeia de chamadas que o pediu (até 24 quadros, a chave pelos 16
+  primeiros, 512 cadeias), e o status final lista as 32 que mais mapearam
+  (`src/runtime/mapsite.c`, chamado em `src/runtime/gate.c`, autoteste de
+  boot em `src/runtime/mapsite_selftest.c`). As pilhas do log passam de 12
+  para 24 quadros.
 - **Docs:** sem as partes do app desktop, do AppImage, das releases e do
   WSL2, com os requisitos do macOS. Os docs herdados continuam em inglês.
 - **Novos:** `README.md`, `CLAUDE.md` e este arquivo, em pt-BR;

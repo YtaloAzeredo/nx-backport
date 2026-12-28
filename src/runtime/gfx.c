@@ -1,4 +1,5 @@
 #include "o2n/gfx.h"
+#include "o2n/s2audio.h"
 #include "o2n/s2only.h"
 
 #include <switch/types.h>
@@ -1154,13 +1155,37 @@ const O2nHookDef g_o2n_gfx_hooks[] = {
     {"_ZN2nn3hid24SetNmousePointerPositionENS0_12NmouseHandleEii", FN(o2n_s2_nmouse_position)},
     {"_ZN2nn4chat10InitializeEv", FN(o2n_s2_chat_initialize)},
     {"_ZN2nn4chat10IsChattingEv", FN(o2n_s2_chat_is_chatting)},
-    /* The Switch 2 audio device manager (auddmg:u), which output streams
-       need (s2only.c): its SDK waits forever in sm. Initialize answers
-       the SDK's own result for it unreachable, so OpenOutputStream fails
-       and the game keeps its audio renderer output. */
+    /* The Switch 2 audio device manager (auddmg:u), which a Switch 1 lacks
+       (s2only.c): its SDK waits forever in sm, so Initialize answers the
+       SDK's own result for it unreachable. Output streams play through the
+       SDK's AudioOut instead (s2audio.c). */
     {"_ZN2nn5audio6devmgr10InitializeEv", FN(o2n_s2_devmgr_initialize)},
     {"_ZN2nn5audio29GetDefaultVirtualOutputDeviceEPNS0_15AudioDeviceNameE",
      FN(o2n_s2_audio_default_output)},
+    {"_ZN2nn5audio16OpenOutputStreamEPNS0_16OutputStreamTypeEPNS_2os11SystemEventEPvmRKNS0_"
+     "15AudioDeviceNameERKNS0_12StreamFormatEiiNS_4util10BitFlagSetILi32ENS0_16OutputStreamFlagEEE",
+     FN(o2n_s2audio_open_event_flags)},
+    {"_ZN2nn5audio16OpenOutputStreamEPNS0_16OutputStreamTypeEPNS_2os11SystemEventEPvmRKNS0_"
+     "15AudioDeviceNameERKNS0_12StreamFormatEii",
+     FN(o2n_s2audio_open_event)},
+    {"_ZN2nn5audio16OpenOutputStreamEPNS0_16OutputStreamTypeEPvmRKNS0_15AudioDeviceNameERKNS0_"
+     "12StreamFormatEiNS_4util10BitFlagSetILi32ENS0_16OutputStreamFlagEEE",
+     FN(o2n_s2audio_open_flags)},
+    {"_ZN2nn5audio16OpenOutputStreamEPNS0_16OutputStreamTypeEPvmRKNS0_15AudioDeviceNameERKNS0_"
+     "12StreamFormatEi",
+     FN(o2n_s2audio_open)},
+    {"_ZN2nn5audio17StartOutputStreamEPNS0_16OutputStreamTypeE", FN(o2n_s2audio_start)},
+    {"_ZN2nn5audio16StopOutputStreamEPNS0_16OutputStreamTypeE", FN(o2n_s2audio_stop)},
+    {"_ZN2nn5audio17PurgeOutputStreamEPNS0_16OutputStreamTypeE", FN(o2n_s2audio_purge)},
+    {"_ZN2nn5audio17CloseOutputStreamEPNS0_16OutputStreamTypeE", FN(o2n_s2audio_close)},
+    {"_ZN2nn5audio17WriteOutputStreamEPNS0_16OutputStreamTypeEPKvi", FN(o2n_s2audio_write)},
+    {"_ZN2nn5audio29GetOutputStreamFreeFrameCountEPKNS0_16OutputStreamTypeE",
+     FN(o2n_s2audio_free_frames)},
+    {"_ZN2nn5audio20GetOutputStreamStateEPKNS0_16OutputStreamTypeE", FN(o2n_s2audio_state)},
+    {"_ZN2nn5audio19SetOutputStreamGainEPNS0_16OutputStreamTypeEfNS_8TimeSpanE",
+     FN(o2n_s2audio_set_gain)},
+    {"_ZN2nn5audio25GetOutputStreamStatisticsEPNS0_16OutputStreamTypeEb",
+     FN(o2n_s2audio_statistics)},
     /* Sends Switch 2 IGeneralService command 101, which Switch 1 nifm lacks
        (s2only.c); GetCurrentProxySetting calls it. */
     {"_ZN2nn4nifm24GetCurrentNetworkProfileEPNS0_20NetworkProfileDataV2E",

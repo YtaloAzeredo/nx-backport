@@ -1056,6 +1056,18 @@ static void gsfold_open(void)
 
 static void warm_read(void);
 
+uint32_t o2n_nvn_queue_scratch(uint32_t packs, uint32_t need)
+{
+    if (!packs) {
+        return QUEUE_SCRATCH_DEFAULT;
+    }
+    uint32_t a = DK_PER_WARP_SCRATCH_MEM_ALIGNMENT;
+    uint32_t want = (need + a - 1) & ~(a - 1);
+    return want < SMALL_SCRATCH_PER_WARP ? SMALL_SCRATCH_PER_WARP
+           : want > QUEUE_SCRATCH_CEIL   ? QUEUE_SCRATCH_CEIL
+                                         : want;
+}
+
 static void pack_open(void)
 {
     if (g_pack_tried) {
@@ -1087,12 +1099,10 @@ static void pack_open(void)
         }
         g_npacks++;
     }
+    g_queue_scratch = o2n_nvn_queue_scratch(g_npacks, g_pack_gfx_scratch);
     if (g_pack_gfx_scratch) {
         uint32_t a = DK_PER_WARP_SCRATCH_MEM_ALIGNMENT;
         uint32_t want = (g_pack_gfx_scratch + a - 1) & ~(a - 1);
-        g_queue_scratch = want < SMALL_SCRATCH_PER_WARP ? SMALL_SCRATCH_PER_WARP
-                          : want > QUEUE_SCRATCH_CEIL  ? QUEUE_SCRATCH_CEIL
-                                                       : want;
         if (want > QUEUE_SCRATCH_CEIL) {
             O2N_ERR("NVN: the pack's largest graphics shader needs 0x%x bytes of scratch per "
                     "warp; the first queue gets at most 0x%x, and such shaders are not loaded",
@@ -10016,6 +10026,7 @@ static uint32_t nvn_stage_mask_to_dk(uint32_t m)
 static void bind_program(NvnQueueHost *q, const RecProgram *r)
 {
     NvnReplayState *rs = &q->rs;
+    const bool gs_was = rs->gprog[DkStage_Geometry] != 0;
     /* Graphics and compute programs have separate bind points: binding one
        leaves the other bound. */
     uint32_t mask = nvn_stage_mask_to_dk(r->stages);
@@ -10036,6 +10047,18 @@ static void bind_program(NvnQueueHost *q, const RecProgram *r)
         rs->gready = 0;
     }
     NvnProgHost *p = nvn_prog_host(r->prog);
+    if (!p && (mask & DkStageFlag_GraphicsMask)) {
+        if ((mask & DkStageFlag_Geometry) && gs_was) {
+            ONCE("NVN: the game took its geometry shader off (no program for deko3d stages "
+                 "0x%x): the GPU's geometry stage goes off too",
+                 mask & DkStageFlag_GraphicsMask);
+        }
+        dkCmdBufBindShaders(q->cb, mask & DkStageFlag_GraphicsMask, NULL, 0);
+        if (mask & DkStageFlag_Geometry) {
+            rs->gs_off = 0;
+        }
+        return;
+    }
     if (!p || !prog_load(p)) {
         return;
     }
