@@ -1,6 +1,7 @@
 import collections
 import os
 import struct
+import zlib
 from typing import Iterator, NamedTuple
 
 import o2n_oodle
@@ -86,10 +87,21 @@ def partition_paths(utoc: str, count: int) -> list[str]:
     return [base + ".ucas"] + ["%s_s%d.ucas" % (base, n) for n in range(1, count)]
 
 
+def patched(data: bytes, at: int, pieces: list[tuple[int, bytes]]) -> bytes:
+    out = None
+    for offset, piece in pieces:
+        lo, hi = max(at, offset), min(at + len(data), offset + len(piece))
+        if lo < hi:
+            out = bytearray(data) if out is None else out
+            out[lo - at : hi - at] = piece[lo - offset : hi - offset]
+    return data if out is None else bytes(out)
+
+
 class Container:
-    def __init__(self, utoc: str):
+    def __init__(self, utoc: str, overlay: dict[str, list[tuple[int, bytes]]] | None = None):
+        overlay = {os.path.normpath(k): v for k, v in (overlay or {}).items()}
         with open(utoc, "rb") as f:
-            d = f.read()
+            d = patched(f.read(), 0, overlay.get(os.path.normpath(utoc), []))
         if d[:16] != TOC_MAGIC:
             raise ValueError("not an IoStore table")
         if len(d) < HEADER.size:
@@ -120,7 +132,13 @@ class Container:
         index_at, pos = pos, pos + (index_size if flags & INDEXED else 0)
         if len(d) < pos:
             raise ValueError("IoStore table cut short")
-        self.ids_at = ids_at
+        self.ids_at, self.spans_at, self.blocks_at, self.names_at = (
+            ids_at,
+            spans_at,
+            blocks_at,
+            names_at,
+        )
+        self.method_length = method_length
         self.paths = read_index(d[index_at:pos]) if flags & INDEXED and index_size else {}
         self.chunk_ids = [d[ids_at + 12 * i : ids_at + 12 * i + 12] for i in range(entries)]
         self.spans = d[spans_at : spans_at + 10 * entries]
@@ -134,12 +152,14 @@ class Container:
         ]
         self.indexes = {cid: i for i, cid in enumerate(self.chunk_ids)}
         self.files = []
+        self.overlays = []
         try:
             for path in partition_paths(utoc, max(1, partition_count)):
                 if not os.path.isfile(path):
                     raise ValueError(
                         "IoStore container partition %s is missing" % os.path.basename(path)
                     )
+                self.overlays.append(overlay.get(os.path.normpath(path), []))
                 self.files.append(open(path, "rb"))
         except BaseException:
             self.close()
@@ -162,10 +182,33 @@ class Container:
     def index_of(self, chunk_id: bytes) -> int | None:
         return self.indexes.get(chunk_id)
 
-    def read(self, index: int) -> bytes:
+    def span(self, index: int) -> tuple[int, int]:
         span = self.spans[10 * index : 10 * index + 10]
-        offset = int.from_bytes(span[:5], "big")
-        length = int.from_bytes(span[5:], "big")
+        return int.from_bytes(span[:5], "big"), int.from_bytes(span[5:], "big")
+
+    def block_entry(self, i: int) -> tuple[int, int, int, int]:
+        entry = self.blocks[BLOCK_ENTRY * i : BLOCK_ENTRY * (i + 1)]
+        return (
+            int.from_bytes(entry[:5], "little"),
+            int.from_bytes(entry[5:8], "little"),
+            int.from_bytes(entry[8:11], "little"),
+            entry[11],
+        )
+
+    def raw_block(self, i: int) -> bytes:
+        where, stored, _, _ = self.block_entry(i)
+        part, at = divmod(where, self.partition_size)
+        if part >= len(self.files):
+            raise ValueError("IoStore chunk outside its blocks")
+        f = self.files[part]
+        f.seek(at)
+        raw = f.read(stored)
+        if len(raw) != stored:
+            raise ValueError("IoStore chunk outside its blocks")
+        return patched(raw, at, self.overlays[part])
+
+    def read(self, index: int) -> bytes:
+        offset, length = self.span(index)
         if not length:
             return b""
         first = offset // self.block_size
@@ -181,29 +224,61 @@ class Container:
             raise ValueError("IoStore chunk outside its blocks")
         return data
 
+    def raw_ranges(self, index: int, start: int, length: int) -> list[tuple[int, int, int]]:
+        span = self.spans[10 * index : 10 * index + 10]
+        if start < 0 or length <= 0 or start + length > int.from_bytes(span[5:], "big"):
+            raise ValueError("bytes outside the IoStore chunk")
+        offset = int.from_bytes(span[:5], "big") + start
+        out: list[tuple[int, int, int]] = []
+        while length:
+            i, within = divmod(offset, self.block_size)
+            if i >= self.block_count:
+                raise ValueError("IoStore chunk outside its blocks")
+            entry = self.blocks[BLOCK_ENTRY * i : BLOCK_ENTRY * (i + 1)]
+            where = int.from_bytes(entry[:5], "little")
+            stored = int.from_bytes(entry[5:8], "little")
+            size = int.from_bytes(entry[8:11], "little")
+            if entry[11] or stored != size:
+                raise ValueError("IoStore block %d is compressed" % i)
+            n = min(length, size - within)
+            if n <= 0:
+                raise ValueError("IoStore chunk outside its blocks")
+            part, at = divmod(where, self.partition_size)
+            at += within
+            if out and out[-1][0] == part and out[-1][1] + out[-1][2] == at:
+                out[-1] = (part, out[-1][1], out[-1][2] + n)
+            else:
+                out.append((part, at, n))
+            offset += n
+            length -= n
+        return out
+
     def block(self, i: int) -> bytes:
-        entry = self.blocks[BLOCK_ENTRY * i : BLOCK_ENTRY * (i + 1)]
-        where = int.from_bytes(entry[:5], "little")
-        stored = int.from_bytes(entry[5:8], "little")
-        size = int.from_bytes(entry[8:11], "little")
-        method = entry[11]
+        _, _, size, method = self.block_entry(i)
         name = ""
         if method:
             name = self.methods[method - 1] if method <= len(self.methods) else "#%d" % method
-            if name.lower() != "oodle":
-                raise ValueError("IoStore block compression %s (only Oodle is read)" % name)
-        part, at = divmod(where, self.partition_size)
-        if part >= len(self.files):
-            raise ValueError("IoStore chunk outside its blocks")
-        f = self.files[part]
-        f.seek(at)
-        raw = f.read(stored)
-        if len(raw) != stored:
-            raise ValueError("IoStore chunk outside its blocks")
+            if name.lower() not in ("oodle", "zlib"):
+                raise ValueError(
+                    "IoStore block compression %s (only Oodle and Zlib are read)" % name
+                )
+        raw = self.raw_block(i)
         if not method:
             if size > len(raw):
                 raise ValueError("IoStore chunk outside its blocks")
             return raw[:size]
+        if name.lower() == "zlib":
+            z = zlib.decompressobj()
+            try:
+                out = z.decompress(raw)
+            except zlib.error as e:
+                raise ValueError("IoStore block %d: Zlib: %s" % (i, e)) from None
+            if not z.eof or z.unused_data or len(out) != size:
+                raise ValueError(
+                    "IoStore block %d: Zlib stream of %d bytes does not end at %d bytes"
+                    % (i, len(raw), size)
+                )
+            return out
         try:
             return o2n_oodle.decompress(raw, size)
         except o2n_oodle.OodleError as e:

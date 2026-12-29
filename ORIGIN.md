@@ -202,16 +202,82 @@ O `CHANGELOG.md` é o histórico do Ounce2NX até a 0.1.6, mantido como está.
   regiões ao mesmo tempo (o sistema de level sets do jogo e as LevelSequences
   que o núcleo importa; não há cvar nem ini que escolha menos): depois do
   primeiro segundo, um pedido de nível por vez
-  (`s.MaxLevelRequestsAtOnceWhileInMatch = 1`). A ferramenta também impede
+  (`s.MaxLevelRequestsAtOnceWhileInMatch = 1`). Na rodada 16, a partida
+  morreu ao criar uma textura de 128 MiB: o atlas de bricks dos distance
+  fields das malhas (`FDistanceFieldSceneData::ResizeBrickAtlasIfNeeded`,
+  1024×1024×128 em R8), que já ocupava 64 MiB e crescia com os mips de
+  distance field lidos com as malhas. O `cvars.ini` tira o suporte do
+  projeto a distance fields (`r.GenerateMeshDistanceFields = 0`, que o
+  `DoesProjectSupportDistanceFields` do jogo lê a cada chamada), descarta o
+  distance field de cada malha ao carregar
+  (`r.StaticMesh.StripDistanceFieldDataDuringLoad = 1`) e fecha os ramos que
+  preparam a cena por conta própria (`r.DistanceFieldShadowing`,
+  `r.AOGlobalDistanceField`, `r.CapsuleIndirectShadows`). A chave
+  `bUseDistanceFields` do `Switch2Engine.ini` não serve: o RHI do jogo a
+  copia para `r.DistanceFields`, que essa verificação não lê. As texturas da
+  simulação de partículas na GPU caem para 512×512
+  (`fx.GPUSimulationTextureSizeX/Y`). A ferramenta também impede
   que pacotes carreguem (`utoc` e `block` no `cvars.ini`): o leitor de
   IoStore (`tools/shaders/o2n_iostore.py`) passa a ler o índice de diretórios
   da tabela, e o tipo do chunk de dados de cada pacote bloqueado vira 0 no
-  pacote de sobreposição, de modo que a busca na tabela não o acha mais. No
-  Orbitals, o bloqueado é o `DA_CinematicDebug`, a lista de cinemáticas do
-  menu de debug, que o GameState importa e que puxa 60 LevelSequences e
-  níveis de outras regiões para toda partida (uns 270 MiB). Testes em
-  `tests/test_cvarpack.py` e `tests/test_iostore.py`, com um pak e uma
-  tabela montados no próprio teste.
+  pacote de sobreposição, de modo que a busca na tabela não o acha mais.
+  Só isso não basta: o carregador do jogo (AsyncLoading2) tira a lista de
+  imports de cada pacote do registro de pacotes do contêiner (o container
+  header, chunk de tipo 6) e os pede antes de ler o próprio pacote, então
+  nas rodadas 14 e 15 o que os pacotes bloqueados importavam continuou
+  carregando. Por isso cada pacote bloqueado também sai do registro: o ID
+  dele no array `PackageIds` vira o vizinho livre (+1, ou −1 se +1 já existe
+  ou desordena o array), e o jogo, que monta uma tabela hash com esses IDs,
+  deixa de achá-lo. O registro do Orbitals fica em blocos sem compressão;
+  `Container.raw_ranges` (`tools/shaders/o2n_iostore.py`) diz onde ficam
+  esses bytes em cada partição do `.ucas`. Todas as mudanças cabem em duas
+  faixas do pacote de sobreposição (uma na tabela, uma no `.ucas`), e a linha
+  `block =` pode se repetir. No Orbitals ficam bloqueados 358 pacotes: o
+  `DA_CinematicDebug`, a lista de cinemáticas do menu de debug; três níveis
+  da arena do Togen, que importam as mesmas 60 LevelSequences; e os níveis
+  das outras regiões, que os level sets pedem. Juntos, uns 460 MiB da carga
+  da partida. Bloquear também as 13 salas de minigame da nave (rodada 18),
+  que vêm por streaming com o level set do interior da nave e que nenhum
+  pacote importa, deixou a carga parada para sempre, sem erro: as leituras
+  pararam e a partida esperou essas salas. Elas voltaram. Testes em `tests/test_cvarpack.py` e `tests/test_iostore.py`,
+  com um pak e uma tabela montados no próprio teste.
+- **Ferramenta de cvars, texturas pela metade (`shrink =`, novo):** mesmo
+  sem as salas e as regiões, a partida enchia a memória do jogo, e cerca de
+  330 MiB do que ficava vivo eram texturas de interface. Cada uma é um
+  UTexture2D com um só nível BGRA8 sem compressão, de até 4096×4096, gravado
+  dentro do próprio export (bulk data inline), já no layout em blocos do
+  Switch 2. O jogo cria a textura com o tamanho do nível e copia o nível
+  inteiro na memória de GPU dela. `tools/host/o2n_texshrink.py` lê e valida
+  o pacote Zen, desfaz o layout em blocos, reduz pela metade (média de 2×2
+  em luz linear quando a textura é sRGB, igual à `o2n_half_fill` do
+  runtime), refaz o layout com a altura de bloco que o cooker daria ao
+  tamanho novo e corrige os campos de tamanho: o do export no mapa de
+  exports, o do bulk data, o SkipOffset, o ExtData e as dimensões do nível.
+  As dimensões da textura (as da PlatformData) ficam cheias: o RHI do jogo
+  tira o tamanho do nível (`FTexture2DResource::CreateTexture`), e a
+  interface, que lê as da PlatformData, continua desenhando no mesmo
+  tamanho.
+  Não dá para comprimir em Oodle no PC sem a biblioteca, e sem compressão o
+  pacote novo não cabe. Mas o leitor de IoStore do jogo também descomprime
+  Zlib (`FCompression::UncompressMemory`), e a tabela só tem o nome
+  "Oodle", em 32 bytes. Como o leitor lê os nomes com Count × Length, a
+  ferramenta grava Count 2 e Length 16, com "Oodle" e "Zlib" nos mesmos 32
+  bytes: a tabela não muda de tamanho e o método 1 continua sendo Oodle.
+  Cada bloco novo vira Zlib, ou repete os bytes de um bloco Oodle antigo de
+  mesmo conteúdo. Os blocos ficam no espaço dos blocos antigos do pacote no
+  `.ucas`, e o span e as entradas de bloco do chunk mudam na tabela. No
+  Orbitals, as 146 texturas usam cerca de 59 dos 162 MiB que ocupavam.
+  Antes de gravar, a ferramenta relê cada chunk pela tabela corrigida e
+  confere que os outros chunks não mudaram. Todas as mudanças da tabela
+  saem numa faixa só, e a ferramenta para com erro se o pacote passar das
+  256 faixas que o runtime aceita.
+  `o2n_iostore.Container` passou a ler blocos Zlib, o comprimento dos nomes
+  de método e um overlay de bytes, para conferir a própria saída. Os hashes
+  por chunk da tabela ficam desatualizados, mas o jogo só os confere no
+  download sob demanda, que o Orbitals não usa.
+  Testes em `tests/test_texshrink.py`, `tests/test_cvarpack.py` e
+  `tests/test_iostore.py`, com texturas pequenas e contêineres montados no
+  próprio teste.
 - **Runtime, lista de shaders faltando:** no original, o
   `shaders-missing.txt` só era aberto (e esvaziado) quando o primeiro shader
   faltava, então uma rodada sem faltas deixava a lista de uma rodada
@@ -310,6 +376,40 @@ O `CHANGELOG.md` é o histórico do Ounce2NX até a 0.1.6, mantido como está.
   contagem fica no byte que era reservado (`nremap`, até 16 pares, só em
   shaders de vértice). Pacotes antigos continuam valendo: esse byte era
   sempre 0.
+- **Runtime, memória fora do jogo:** no Orbitals a partida para porque o
+  jogo fica sem memória, então o runtime e o NSP passam a ocupar menos:
+  - a área de stubs de cada módulo tem o tamanho que o rewrite vai usar. O
+    original reservava 24 palavras por instrução atômica, e o rewrite usava
+    menos da metade (no `main` do Orbitals, 17 MiB reservados e 7 usados).
+    Agora `o2n_rewrite_stub_words` (`src/runtime/rewrite.c`) emite o stub
+    num buffer de teste e devolve o tamanho dele, mais a palavra de
+    alinhamento de cada `svc`; se a emissão de teste falhar, fica o limite
+    antigo. O teste `tests/test_rewrite_words.py` compila o `rewrite.c` no
+    computador, com o harness `tests/c/rewrite_words.c`, e confere a
+    estimativa contra o que o rewrite usa;
+  - o heap do runtime (`O2N_LAUNCHER_HEAP` em `include/o2n/loader.h`) cai de
+    80 para 64 MiB: no Orbitals o pico foi de 44 a 47 MiB, já com os 24 MiB
+    da memória de transferência do driver da GPU. Esse pico não conta o
+    boot: o original lia cada arquivo de módulo inteiro com `malloc`, e o
+    `main` do Orbitals tem 77 MiB, então com 64 MiB o boot falhava com
+    "cannot read .../exefs/main". Agora o boot lê cada arquivo no extra do
+    heap, logo depois das imagens dos módulos (`o2n_layout_load_extra` em
+    `src/runtime/layout.c`, `read_file_to` em `src/runtime/boot.c`), e
+    devolve essa área quando o layout final (áreas de patch e pilha) ajusta
+    o heap, que agora também pode encolher. O teste
+    `tests/test_layout_load.py` compila o `layout.c` no computador, com o
+    harness `tests/c/layout_load.c`, e confere que a área do arquivo fica
+    depois de todas as imagens e cabe no extra;
+  - a arena da GPU cresce de 2 em 2 MiB em vez de 8 em 8 (`GPU_ARENA_STEP`)
+    e o anel de comandos da primeira fila tem 8 MiB em vez de 16
+    (`RING_SLICES` em `src/runtime/nvn_dk.c`); o Orbitals usa até 4 MiB de
+    comandos por quadro;
+  - chave nova de título `system_resource_mib` no `profile.ini`
+    (`scripts/pack-game.py`, `scripts/o2n_profile.py`, `docs/profile.md`):
+    a memória do kernel para as tabelas de páginas do jogo, que sai da
+    memória que o jogo pode mapear. O padrão continua 48 MiB, o do
+    `config/game.npdm.json`; o Orbitals usou no máximo 7 e pede 24. Testes em
+    `tests/test_pack_npdm.py` e `tests/test_profiles.py`.
 - **Runtime, memória dos pools:** o censo de texturas e buffers por pool só
   aparecia no log de jogos com memória preguiçosa. Agora a lista das maiores
   texturas vem com o total de todos os pools (texturas e buffers vivos,

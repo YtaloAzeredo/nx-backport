@@ -40,4 +40,6 @@ void o2n_layout_place(O2nArenaLayout *l, uint64_t shared_words, uint32_t cave_mo
                       uint64_t cave_words);
 uint32_t o2n_layout_cave_module(const O2nArenaLayout *l);
 void o2n_layout_move(const O2nArenaLayout *l, uint8_t *base);
+uint64_t o2n_layout_load_extra(const O2nArenaLayout *l, uint64_t file_max, uint64_t align,
+                               uint64_t *file_offset);
 int o2n_layout_selftest(char *err, size_t errsz);

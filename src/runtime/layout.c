@@ -58,3 +58,18 @@ void o2n_layout_move(const O2nArenaLayout *l, uint8_t *base)
         memset(base + ml->patch_offset, 0, ml->patch_size);
     }
 }
+
+uint64_t o2n_layout_load_extra(const O2nArenaLayout *l, uint64_t file_max, uint64_t align,
+                               uint64_t *file_offset)
+{
+    uint64_t end = 0;
+    for (uint32_t m = 0; m < l->count; m++) {
+        const O2nModuleLayout *ml = &l->mod[m];
+        if (ml->offset + ml->size > end) {
+            end = ml->offset + ml->size;
+        }
+    }
+    end = O2N_ALIGN_UP(end, 0x1000);
+    *file_offset = end;
+    return O2N_ALIGN_UP(end + file_max, align);
+}

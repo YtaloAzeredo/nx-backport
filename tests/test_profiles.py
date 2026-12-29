@@ -147,6 +147,12 @@ class ProfilesTest(unittest.TestCase):
     def test_orbitals_keeps_unmipped_textures_at_full_size(self):
         self.assertIn("texture_half_unmipped = off", self.orbitals_game_ini())
 
+    def test_orbitals_asks_for_a_smaller_system_resource(self):
+        keys = profile_keys(GAMES / "orbitals")
+        self.assertEqual(int(keys["system_resource_mib"], 0), 24)
+        lines = self.orbitals_game_ini()
+        self.assertFalse([ln for ln in lines if ln.startswith("system_resource_mib")], lines)
+
 
 if __name__ == "__main__":
     unittest.main()

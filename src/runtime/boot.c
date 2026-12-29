@@ -162,6 +162,21 @@ static uint8_t *read_file(const char *path, size_t *len, size_t limit)
     return buf;
 }
 
+static bool read_file_to(const char *path, uint8_t *dst, size_t cap, size_t *len)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        return false;
+    }
+    setvbuf(f, NULL, _IONBF, 0);
+    struct stat sb;
+    bool ok = fstat(fileno(f), &sb) == 0 && sb.st_size > 0 && (size_t)sb.st_size <= cap &&
+              fread(dst, 1, (size_t)sb.st_size, f) == (size_t)sb.st_size;
+    fclose(f);
+    *len = ok ? (size_t)sb.st_size : 0;
+    return ok;
+}
+
 static void cleanup(void)
 {
     uint32_t rc;
@@ -1919,12 +1934,16 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     }
 
     /* 3. Module headers and layout. */
+    uint64_t file_max = 0;
     for (uint32_t k = 0; k < g_b.dump.module_count; k++) {
         size_t len;
         snprintf(path, sizeof(path), "%s/%s", g_b.dump.exefs, g_b.dump.modules[k]);
         uint8_t *hdr = read_file(path, &len, O2N_NSO_HEADER_SIZE);
         if (!hdr) {
             FAIL("cannot read %s", path);
+        }
+        if (len > file_max) {
+            file_max = len;
         }
         O2nNsoHeader h;
         char perr[128];
@@ -1941,7 +1960,8 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     o2n_logfile_pump();
 
     /* 4. Load into the arena source. */
-    g_b.extra = O2N_ALIGN_UP(modules_end, O2N_HEAP_ALIGN);
+    uint64_t file_off = 0;
+    g_b.extra = o2n_layout_load_extra(&g_b.lay, file_max, O2N_HEAP_ALIGN, &file_off);
     rc = o2n_heap_set_extra(g_b.extra, &g_b.src);
     if (R_FAILED(rc)) {
         FAIL("heap for 0x%lx bytes of modules: 0x%x", (unsigned long)g_b.extra, rc);
@@ -1962,14 +1982,13 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         size_t len;
         u64 t0 = armGetSystemTick();
         snprintf(path, sizeof(path), "%s/%s", g_b.dump.exefs, ml->name);
-        uint8_t *file = read_file(path, &len, 0);
-        if (!file) {
+        uint8_t *file = (uint8_t *)(uintptr_t)(g_b.src + file_off);
+        if (!read_file_to(path, file, file_max, &len)) {
             FAIL("cannot read %s", path);
         }
         char perr[128];
         int lrc = o2n_nso_load(&ml->hdr, file, len, (uint8_t *)(uintptr_t)(g_b.src + ml->offset),
                                ml->size, perr, sizeof(perr));
-        free(file);
         if (lrc != 0) {
             FAIL("%s: %s", ml->name, perr);
         }
@@ -2019,7 +2038,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
     g_b.stack_size = O2N_ALIGN_UP(np->main_stack_size ? np->main_stack_size : 0x100000, 0x1000);
     g_b.stack_src = g_b.src + g_b.lay.total_size;
     uint64_t need = O2N_ALIGN_UP(g_b.lay.total_size + g_b.stack_size, O2N_HEAP_ALIGN);
-    if (need > g_b.extra) {
+    if (need != g_b.extra) {
         rc = o2n_heap_set_extra(need, NULL);
         if (R_FAILED(rc)) {
             FAIL("heap for patch area and stack (0x%lx bytes): 0x%x", (unsigned long)need, rc);

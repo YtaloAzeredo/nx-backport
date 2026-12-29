@@ -37,6 +37,9 @@ Profile keys:
                    game's first EnsureSaveData, with the sizes of that time
   save_journal_size  its journal size in bytes, the most one commit may
                    write (default: nacptool's, 0x180000)
+  system_resource_mib  the kernel memory for the game's page tables, in MiB,
+                   even, 2 to 128 (default: config/game.npdm.json's, 48); it
+                   comes out of the memory the game can map
 """
 
 import hashlib
@@ -104,6 +107,31 @@ def icon_problem(data):
     return "a JPEG without a frame header"
 
 
+SYSTEM_RESOURCE_MIB = (2, 128)
+
+
+def system_resource_mib(value):
+    try:
+        mib = int(value, 0)
+    except ValueError:
+        die("system_resource_mib is not a number: %r" % value)
+    lo, hi = SYSTEM_RESOURCE_MIB
+    if mib < lo or mib > hi or mib % 2:
+        die("system_resource_mib must be an even number from %d to %d (got %d)" % (lo, hi, mib))
+    return mib
+
+
+def npdm_json(prof):
+    with open(os.path.join(REPO, "config", "game.npdm.json")) as f:
+        npdm = json.load(f)
+    npdm["name"] = re.sub(r"[^A-Za-z0-9._\-]", "", prof["folder"])[:15] or "o2n-game"
+    for k in ("program_id", "program_id_range_min", "program_id_range_max"):
+        npdm[k] = "0x%016X" % prof["title_id"]
+    if prof.get("system_resource_mib"):
+        npdm["system_resource_size"] = "0x%X" % (prof["system_resource_mib"] << 20)
+    return npdm
+
+
 def read_profile(path):
     prof = {}
     try:
@@ -132,6 +160,8 @@ def read_profile(path):
                 die("%s is not a number: %r" % (k, prof[k]))
             if prof[k] <= 0 or prof[k] % 0x4000:
                 die("%s must be a positive multiple of 0x4000 (got 0x%x)" % (k, prof[k]))
+    if prof.get("system_resource_mib"):
+        prof["system_resource_mib"] = system_resource_mib(prof["system_resource_mib"])
     return prof
 
 
@@ -437,11 +467,7 @@ def cmd_pack(args):
     for d in ("exefs", "control", "nsp", "tmp", "nca", "backup"):
         os.makedirs(os.path.join(work, d))
 
-    with open(os.path.join(REPO, "config", "game.npdm.json")) as f:
-        npdm = json.load(f)
-    npdm["name"] = re.sub(r"[^A-Za-z0-9._\-]", "", prof["folder"])[:15] or "o2n-game"
-    for k in ("program_id", "program_id_range_min", "program_id_range_max"):
-        npdm[k] = "0x%016X" % tid
+    npdm = npdm_json(prof)
     with open(os.path.join(work, "npdm.json"), "w") as f:
         json.dump(npdm, f, indent=2)
     run([npdmtool, os.path.join(work, "npdm.json"), os.path.join(work, "exefs", "main.npdm")])

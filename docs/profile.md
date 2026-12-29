@@ -65,6 +65,7 @@ These go into the title (NSP). After a change, build and install it again.
 | `experimental = 1` | a profile still being made |
 | `overclocking = required` | the game needs the console overclocked to play well (default `not_required`) |
 | `save_size`, `save_journal_size` | save data sizes in bytes |
+| `system_resource_mib` | the kernel memory for the game's page tables, in MiB, even, 2 to 128 (default 48, from `config/game.npdm.json`); it comes out of the memory the game can map |
 
 ## Game keys
 

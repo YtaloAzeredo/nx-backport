@@ -29,18 +29,27 @@ em [ORIGIN.md](ORIGIN.md).
 ## Jogos
 
 - **Orbitals Deluxe Edition** (`games/orbitals`): atualização 1.0.5 (`327680`),
-  experimental. Ainda não inicia: o jogo prepara a memória, inicia os
-  gráficos e o áudio (o Wwise passa para o Opus por software) e passa o vídeo
-  de abertura, que aparece como uma tela branca com som. Depois do vídeo, o
-  jogo reabre a janela, e nos primeiros quadros da cena seguinte uma unidade
-  de textura da GPU lê o endereço 0: o canal da GPU falha, e o tratador de
-  erros de GPU do SDK encerra o jogo. O perfil pede 48 GiB de espaço de
-  endereços em vez dos 62 GiB do jogo, que não cabem no Switch 1, e faz o
-  jogo liberar os pools de memória da GPU sem acesso da CPU pelo endereço de
-  CPU da memória deles (o jogo usava o endereço de GPU do pool, que no
-  runtime do Switch 1 não é o mesmo da CPU).
-  O pacote de shaders ainda não tem 305 vertex shaders, e partes da tela
-  podem não ser desenhadas.
+  experimental. Abre, passa os vídeos de abertura com som e mostra o menu
+  principal, com o fundo 3D ainda incompleto, e as seleções de modo e de
+  personagens. Depois da escolha, a partida começa a carregar, e o jogo
+  fecha por falta de memória: o processo tem 3285 MiB no Switch 1, e o jogo
+  passa de 2900 MiB mapeados antes de a partida terminar de carregar. O
+  perfil pede 48 GiB de espaço de endereços em vez dos 62 GiB do jogo, que
+  não cabem no Switch 1. Também faz o jogo liberar os pools de memória da
+  GPU sem acesso da CPU pelo endereço de CPU da memória deles (o jogo usava
+  o endereço de GPU do pool, que no runtime do Switch 1 não é o mesmo da
+  CPU). O `cvars.ini` impede que carreguem 358 pacotes que a partida puxa
+  sem precisar: a lista de cinemáticas do menu de debug, três níveis da
+  arena do Togen que importam as mesmas cinemáticas e os níveis das outras
+  regiões (Factory, Deep Matter Caves, Secret Gardens, Frozen Depths, Togen e
+  outras), uns 460 MiB da carga da partida. Essas regiões ficam vazias; a
+  área seguinte, o voo de saída do Settlement, continua. As 146 texturas de interface grandes ficam com metade da
+  largura e da altura (`shrink =`): ocupam um quarto da memória, o que deve
+  poupar uns 250 MiB do que a partida mantinha vivo. Ele também reduz as
+  texturas da simulação de partículas na GPU para 512×512 e desliga os
+  distance fields das malhas (sombras distantes, campo global usado por
+  partículas e materiais): o atlas deles crescia de 64 para 128 MiB no meio
+  da carga e derrubava a partida.
 
 ## Requisitos
 
@@ -141,10 +150,27 @@ python3 -I tools/host/o2n_cvarpack.py <dump>/updates/<versão>/romfs games/<past
 O `cvars.ini` diz o `.pak`, o ini e os arquivos que o jogo nunca lê e cujo
 espaço o ini novo ocupa (`pak`, `ini`, `room`). Depois vem uma seção por
 perfil de dispositivo, com linhas `cvar = valor`. Antes da primeira seção,
-`utoc` e `block` (sempre juntos) impedem que pacotes carreguem: `utoc` é a
-tabela do contêiner IoStore e `block`, os caminhos dos pacotes no índice dela,
-separados por espaço. O carregador do jogo deixa de achar o dado de cada um
-(1 byte no pacote de sobreposição para cada pacote). Aponte o `movie_pack` do
+`utoc` e `block` impedem que pacotes carreguem: `utoc` é a tabela do
+contêiner IoStore e `block`, os caminhos dos pacotes no índice dela,
+separados por espaço; a linha `block =` pode se repetir, e cada uma soma os
+seus. Cada pacote sai do registro de pacotes do contêiner (o container
+header, um bloco sem compressão no `.ucas`, onde o ID dele passa a ser o
+vizinho livre), e o tipo do dado dele vira 0 na tabela: o carregador do jogo
+não o acha nem puxa o que ele importa. As mudanças de todos os pacotes cabem
+em duas faixas do pacote de sobreposição, uma na tabela e uma no `.ucas`; a
+ferramenta para com erro se o registro estiver comprimido, faltar ou não
+tiver o pacote.
+
+A linha `shrink =` (também com `utoc`, também repetível) leva texturas à
+metade da largura e da altura. Vale para texturas de um só nível, sem
+compressão de GPU, em BGRA8 ou RGBA8, como as de interface. A ferramenta
+reescreve o pacote com o nível menor e o guarda com Zlib no espaço dos
+blocos antigos dele no `.ucas`. O tamanho que a interface lê continua o
+cheio. Ela para com erro se a textura não servir, se não couber, se o
+caminho vier duas vezes ou também estiver em `block =`. Imprime uma linha
+por textura, com os tamanhos e o espaço usado.
+
+Aponte o `movie_pack` do
 `local.ini` para o pacote e envie com
 `python3 -I scripts/sdftp.py push-movies games/<pasta>`. Cada jogo tem um
 só `movies.pack`: o de cvars toma o lugar do de vídeos.

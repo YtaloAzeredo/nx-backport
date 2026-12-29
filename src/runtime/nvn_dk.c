@@ -81,7 +81,7 @@
 #define CODE_ARENAS 64
 #define CODE_SHADER_MAX (64u << 20)
 #define SUPPORT_SIZE 0x1000u
-#define GPU_ARENA_STEP (8ull << 20)
+#define GPU_ARENA_STEP (2ull << 20)
 /* Queue scratch comes from here: the game queues (the first sized from the
    shader pack, 26 MiB for packs that do not say), and 8 or 128 MiB for each
    big-scratch queue once a compute shader runs that needs one, besides
@@ -6806,7 +6806,7 @@ void o2n_nvn_set_swapchain_images(uint32_t n)
    RING_SLICES_SMALL slices (4 MiB), 36 MiB less in all. A queue that runs
    out waits for the GPU to pass its oldest slice; the frame pacing summary
    gives that wait ("other submits waited"). */
-#define RING_SLICES 64
+#define RING_SLICES 32
 #define RING_SLICES_SMALL 16
 #define RING_SLICE (256u << 10)
 #define QB_OLD 8 /* replaced QueueBlock blocks a queue keeps until it closes */

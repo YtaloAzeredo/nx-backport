@@ -682,18 +682,37 @@ static bool emit_svc(Asm *a, uint32_t i, uint64_t ret, uint64_t gate)
     return put_b(a, ret);
 }
 
+#define STUB_SIZE_AT 0x10000000ull
+#define STUB_SIZE_CAP 64u
+
 size_t o2n_rewrite_stub_words(uint32_t insn, const O2nRewriteOptions *opt)
 {
-    switch (o2n_rewrite_classify(insn, opt)) {
+    int kind = o2n_rewrite_classify(insn, opt);
+    size_t bound;
+    switch (kind) {
     case O2N_SITE_LSE:
-        return 24;
+        bound = 24;
+        break;
     case O2N_SITE_SVC:
-        return 9 + 1; /* + alignment pad */
+        bound = 9 + 1; /* + alignment pad */
+        break;
     case O2N_SITE_TICK:
-        return 8;
+        bound = 8;
+        break;
     default:
         return 0;
     }
+    O2nRewriteOptions o = {0};
+    if (opt) {
+        o = *opt;
+    }
+    o.spin_count = o.spin_entry ? STUB_SIZE_AT : 0;
+    uint32_t out[STUB_SIZE_CAP];
+    size_t used = 0;
+    if (o2n_rewrite_emit(insn, STUB_SIZE_AT, STUB_SIZE_AT, &o, out, STUB_SIZE_CAP, &used) < 0) {
+        return bound;
+    }
+    return used + (kind == O2N_SITE_SVC ? 1 : 0);
 }
 
 long o2n_rewrite_emit(uint32_t insn, uint64_t site_addr, uint64_t stub_addr,

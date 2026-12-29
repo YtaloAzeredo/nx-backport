@@ -1,4 +1,6 @@
 import argparse
+import bisect
+import collections
 import hashlib
 import os
 import struct
@@ -11,6 +13,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import o2n_iostore
 import o2n_movies
 import o2n_oodle
+import o2n_texshrink
 from o2n_shextract import UeReader
 
 PAK_MAGIC = 0x5A6F12E1
@@ -30,8 +33,18 @@ BOM = b"\xef\xbb\xbf"
 PROFILE_SUFFIX = " DeviceProfile"
 CVAR = "+CVars="
 SETTINGS = ("pak", "ini", "room")
-OPTIONAL = ("utoc", "block")
+OPTIONAL = ("utoc", "block", "shrink")
+REPEATED = ("block", "shrink")
 EXPORT_BUNDLE_DATA = 1
+CONTAINER_HEADER = 6
+STORE_MAGIC = 0x496F436E
+STORE_COUNT = 16
+STORE_IDS = 20
+M64 = (1 << 64) - 1
+METHOD_COUNT_AT = 36
+ZLIB = "Zlib"
+ALIGN = 16
+MAX_RANGES = 256
 
 
 class Error(Exception):
@@ -45,6 +58,23 @@ class Cvars(NamedTuple):
     edits: dict[str, dict[str, str]]
     utoc: str = ""
     block: list[str] = []
+    shrink: list[str] = []
+
+
+class Shrunk(NamedTuple):
+    utoc: str
+    name: str
+    chunk: int
+    width: int
+    height: int
+    new_width: int
+    new_height: int
+    old_size: int
+    new_size: int
+    used: int
+    room: int
+    reused: int
+    digest: bytes
 
 
 class Entry(NamedTuple):
@@ -92,12 +122,12 @@ def read_cvars(path: str) -> Cvars:
             raise Error("%s: not %s line" % (at, what))
         key, value = (s.strip() for s in line.split("=", 1))
         if section is None:
-            if key not in SETTINGS + OPTIONAL or key in settings:
+            if key not in SETTINGS + OPTIONAL or (key in settings and key not in REPEATED):
                 raise Error(
                     "%s: %s is not a setting, or comes twice (before the first section: %s)"
                     % (at, key, ", ".join(SETTINGS + OPTIONAL))
                 )
-            settings[key] = value
+            settings[key] = "%s %s" % (settings[key], value) if key in settings else value
             continue
         if not key or any(c.isspace() for c in key):
             raise Error("%s: %r is not a cvar name" % (at, key))
@@ -107,13 +137,37 @@ def read_cvars(path: str) -> Cvars:
     for key in SETTINGS:
         if not settings.get(key):
             raise Error("%s: no %s = line before the first section" % (path, key))
-    utoc, block = settings.get("utoc", ""), settings.get("block", "").split()
-    if bool(utoc) != bool(block):
-        raise Error("%s: utoc = and block = come together, or not at all" % path)
-    return Cvars(settings["pak"], settings["ini"], settings["room"].split(), edits, utoc, block)
+    utoc = settings.get("utoc", "")
+    block, shrink = settings.get("block", "").split(), settings.get("shrink", "").split()
+    if bool(utoc) != bool(block or shrink):
+        raise Error("%s: utoc = and block = or shrink = come together, or not at all" % path)
+    return Cvars(
+        settings["pak"], settings["ini"], settings["room"].split(), edits, utoc, block, shrink
+    )
 
 
-def block_ranges(romfs: str, utoc: str, block: list[str]) -> list[dict]:
+def package_chunks(c, utoc: str, names: list[str], setting: str) -> list[tuple[str, int]]:
+    chunks, seen = [], set()
+    for name in names:
+        i = c.paths.get(name)
+        if i is None:
+            raise Error("%s is not in the index of %s" % (name, utoc))
+        if name in seen:
+            raise Error("%s comes twice in %s =" % (name, setting))
+        seen.add(name)
+        cid = c.chunk_ids[i]
+        if cid[11] != EXPORT_BUNDLE_DATA:
+            raise Error(
+                "%s is chunk %d of type %d in %s, not a package's data (type %d)"
+                % (name, i, cid[11], utoc, EXPORT_BUNDLE_DATA)
+            )
+        chunks.append((name, i))
+    return chunks
+
+
+def container_ranges(
+    romfs: str, utoc: str, block: list[str], shrink: list[str]
+) -> tuple[list[dict], list[tuple[str, str, int]], list[Shrunk]]:
     toc_path = os.path.join(romfs, utoc)
     if not os.path.isfile(toc_path):
         raise Error("no %s in %s" % (utoc, romfs))
@@ -122,33 +176,278 @@ def block_ranges(romfs: str, utoc: str, block: list[str]) -> list[dict]:
     except ValueError as e:
         raise Error("%s: %s" % (utoc, e)) from None
     with c, open(toc_path, "rb") as f:
-        size = os.fstat(f.fileno()).st_size
-        ranges = []
-        for name in block:
-            i = c.paths.get(name)
-            if i is None:
-                raise Error("%s is not in the index of %s" % (name, utoc))
-            cid = c.chunk_ids[i]
-            if cid[11] != EXPORT_BUNDLE_DATA:
-                raise Error(
-                    "%s is chunk %d of type %d in %s, not a package's data (type %d)"
-                    % (name, i, cid[11], utoc, EXPORT_BUNDLE_DATA)
-                )
-            if c.index_of(cid[:11] + b"\0") is not None:
+        toc = f.read()
+        blocked = package_chunks(c, utoc, block, "block")
+        for name, i in blocked:
+            if c.index_of(c.chunk_ids[i][:11] + b"\0") is not None:
                 raise Error("%s: %s has a chunk of type 0 already" % (utoc, name))
-            at = c.ids_at + 12 * i + 11
-            f.seek(at)
-            ranges.append(
-                {
-                    "path": utoc,
-                    "file_size": size,
-                    "offset": at,
-                    "data": b"\0",
-                    "check": o2n_movies.fnv64(f.read(1)),
-                    "name": name,
-                    "chunk": i,
-                }
+        shrunk = package_chunks(c, utoc, shrink, "shrink")
+        for name, _ in shrunk:
+            if name in block:
+                raise Error("%s is in both block = and shrink =" % name)
+        edits = [(c.ids_at + 12 * i + 11, b"\0") for _, i in blocked]
+        ranges = store_ranges(romfs, utoc, c, blocked) if blocked else []
+        done = []
+        if shrunk:
+            more, pieces, done = shrink_ranges(romfs, utoc, c, shrunk)
+            edits += more
+            ranges += pieces
+        ranges.insert(0, toc_range(utoc, toc, edits))
+        if done:
+            check_shrunk(romfs, utoc, c, ranges, done)
+    return ranges, [(utoc, name, i) for name, i in blocked], done
+
+
+def toc_range(utoc: str, toc: bytes, edits: list[tuple[int, bytes]]) -> dict:
+    edits = sorted(edits)
+    for (a, d), (b, _) in zip(edits, edits[1:]):
+        if a + len(d) > b:
+            raise Error("%s: two changes meet at +0x%x" % (utoc, b))
+    lo, hi = edits[0][0], max(a + len(d) for a, d in edits)
+    data = bytearray(toc[lo:hi])
+    for a, d in edits:
+        data[a - lo : a - lo + len(d)] = d
+    return {
+        "path": utoc,
+        "file_size": len(toc),
+        "offset": lo,
+        "data": bytes(data),
+        "check": o2n_movies.fnv64(toc[lo : lo + min(hi - lo, o2n_movies.CHECK)]),
+    }
+
+
+def zlib_method(c) -> tuple[int | None, list[tuple[int, bytes]]]:
+    names = [m.lower() for m in c.methods]
+    if ZLIB.lower() in names:
+        return names.index(ZLIB.lower()) + 1, []
+    count = len(c.methods)
+    size = count * c.method_length
+    if not count or size % (count + 1):
+        return None, []
+    length = size // (count + 1)
+    wanted = [m.encode() for m in c.methods + [ZLIB]]
+    if any(len(m) >= length for m in wanted):
+        return None, []
+    table = b"".join(m.ljust(length, b"\0") for m in wanted)
+    return count + 1, [
+        (METHOD_COUNT_AT, struct.pack("<II", count + 1, length)),
+        (c.names_at, table),
+    ]
+
+
+def block_extents(c) -> tuple[list[int], list[tuple[int, int, int]]]:
+    extents = []
+    for b in range(c.block_count):
+        where, stored, _, _ = c.block_entry(b)
+        extents.append((where, where + stored, b))
+    extents.sort()
+    return [e[0] for e in extents], extents
+
+
+def region(c, romfs: str, utoc: str, name: str, extents, first: int, last: int) -> tuple[int, int]:
+    starts, spans = extents
+    own = [c.block_entry(b) for b in range(first, last + 1)]
+    lo = min(where for where, _, _, _ in own)
+    end = max(where + stored for where, stored, _, _ in own)
+    part = lo // c.partition_size
+    if (end - 1) // c.partition_size != part:
+        raise Error("%s: its blocks span two partitions of %s" % (name, utoc))
+    k = bisect.bisect_left(starts, lo)
+    if k and spans[k - 1][1] > lo:
+        raise Error(
+            "%s: block %d, not one of its own, overlaps its blocks in %s"
+            % (name, spans[k - 1][2], utoc)
+        )
+    while k < len(spans) and spans[k][0] < end:
+        if not first <= spans[k][2] <= last:
+            raise Error(
+                "%s: block %d, not one of its own, lies between its blocks in %s"
+                % (name, spans[k][2], utoc)
             )
+        k += 1
+    path = o2n_iostore.partition_paths(utoc, part + 1)[part]
+    hi = min(
+        end + (-end % ALIGN), part * c.partition_size + os.path.getsize(os.path.join(romfs, path))
+    )
+    if k < len(spans):
+        hi = min(hi, spans[k][0])
+    return lo, hi
+
+
+def block_entry_bytes(where: int, stored: int, size: int, method: int) -> bytes:
+    return (
+        where.to_bytes(5, "little")
+        + stored.to_bytes(3, "little")
+        + size.to_bytes(3, "little")
+        + bytes([method])
+    )
+
+
+def shrink_ranges(
+    romfs: str, utoc: str, c, chunks: list[tuple[str, int]]
+) -> tuple[list[tuple[int, bytes]], list[dict], list[Shrunk]]:
+    method, method_edits = zlib_method(c)
+    extents = block_extents(c)
+    packages = collections.Counter(cid[:8] for cid in c.chunk_ids)
+    edits, ranges, done = [], [], []
+    zlib_used = False
+    for name, i in chunks:
+        if packages[c.chunk_ids[i][:8]] > 1:
+            raise Error("%s: cannot shrink it: its package has other chunks in %s" % (name, utoc))
+        offset, length = c.span(i)
+        if not length or offset % c.block_size:
+            raise Error("%s: its chunk does not start a block of %s" % (name, utoc))
+        first, last = offset // c.block_size, (offset + length - 1) // c.block_size
+        try:
+            originals = [
+                (c.block_entry(b)[3], c.raw_block(b), c.block(b)) for b in range(first, last + 1)
+            ]
+        except (ValueError, o2n_oodle.OodleError) as e:
+            raise Error("%s: %s: %s" % (utoc, name, e)) from None
+        old = b"".join(plain for _, _, plain in originals)[:length]
+        try:
+            new, tex = o2n_texshrink.shrink(old)
+        except o2n_texshrink.Error as e:
+            raise Error("%s: cannot shrink it: %s" % (name, e)) from None
+        blocks = o2n_texshrink.encode_blocks(new, c.block_size, originals, method)
+        if len(blocks) > last - first + 1:
+            raise Error("%s: the half-size package takes more blocks than the old one" % name)
+        lo, hi = region(c, romfs, utoc, name, extents, first, last)
+        try:
+            entries, data = o2n_texshrink.place_blocks(blocks, lo, hi)
+        except o2n_texshrink.Error as e:
+            raise Error(
+                "%s: the half-size package does not fit where its blocks are: it %s" % (name, e)
+            ) from None
+        zlib_used |= method is not None and any(b.method == method for b in blocks)
+        edits.append((c.spans_at + 10 * i + 5, len(new).to_bytes(5, "big")))
+        edits.append((c.blocks_at + 12 * first, b"".join(block_entry_bytes(*e) for e in entries)))
+        part, at = divmod(lo, c.partition_size)
+        path = o2n_iostore.partition_paths(utoc, part + 1)[part]
+        with open(os.path.join(romfs, path), "rb") as f:
+            size = os.fstat(f.fileno()).st_size
+            f.seek(at)
+            original = f.read(min(len(data), o2n_movies.CHECK))
+        ranges.append(
+            {
+                "path": path,
+                "file_size": size,
+                "offset": at,
+                "data": data,
+                "check": o2n_movies.fnv64(original),
+            }
+        )
+        done.append(
+            Shrunk(
+                utoc,
+                name,
+                i,
+                tex.width,
+                tex.height,
+                tex.width // 2,
+                tex.height // 2,
+                len(old),
+                len(new),
+                len(data),
+                hi - lo,
+                sum(b.reused for b in blocks),
+                hashlib.sha1(new).digest(),
+            )
+        )
+    if zlib_used:
+        edits += method_edits
+    return edits, ranges, done
+
+
+def check_shrunk(romfs: str, utoc: str, c, ranges: list[dict], done: list[Shrunk]) -> None:
+    overlay: dict[str, list[tuple[int, bytes]]] = {}
+    for r in ranges:
+        overlay.setdefault(os.path.join(romfs, r["path"]), []).append((r["offset"], r["data"]))
+    changed = {s.chunk for s in done}
+    try:
+        with o2n_iostore.Container(os.path.join(romfs, utoc), overlay) as check:
+            if check.paths != c.paths or any(
+                check.span(i) != c.span(i) for i in range(len(c.chunk_ids)) if i not in changed
+            ):
+                raise Error("the patched %s moves chunks it should keep" % utoc)
+            for s in done:
+                if hashlib.sha1(check.read(s.chunk)).digest() != s.digest:
+                    raise Error("the patched %s does not read %s back" % (utoc, s.name))
+    except (ValueError, o2n_oodle.OodleError) as e:
+        raise Error("the patched %s: %s" % (utoc, e)) from None
+
+
+def moved_ids(ids: list[int], wanted: list[tuple[str, int]], utoc: str) -> list[int]:
+    new = list(ids)
+    where = {p: k for k, p in enumerate(ids)}
+    taken = set(ids)
+    ordered = all(a < b for a, b in zip(ids, ids[1:]))
+    for name, pid in wanted:
+        k = where.get(pid)
+        if k is None:
+            raise Error("%s is not in the package store of %s" % (name, utoc))
+        for cand in ((pid + 1) & M64, (pid - 1) & M64):
+            if not cand or cand in taken:
+                continue
+            if ordered and (
+                (k and cand <= new[k - 1]) or (k + 1 < len(new) and cand >= new[k + 1])
+            ):
+                continue
+            break
+        else:
+            raise Error("%s: no free package id next to 0x%x in %s" % (name, pid, utoc))
+        taken.add(cand)
+        new[k] = cand
+    return new
+
+
+def store_ranges(romfs: str, utoc: str, c, chunks: list[tuple[str, int]]) -> list[dict]:
+    heads = c.chunks_of_type(CONTAINER_HEADER)
+    if len(heads) != 1:
+        raise Error("%s has %d container headers (its package store), not one" % (utoc, len(heads)))
+    head = heads[0]
+    try:
+        header = c.read(head)
+    except (ValueError, o2n_oodle.OodleError) as e:
+        raise Error("%s: package store: %s" % (utoc, e)) from None
+    if len(header) < STORE_IDS or struct.unpack_from("<I", header)[0] != STORE_MAGIC:
+        raise Error("%s: its container header has no IoCn signature" % utoc)
+    (count,) = struct.unpack_from("<i", header, STORE_COUNT)
+    if count < 0 or STORE_IDS + 8 * count > len(header):
+        raise Error("%s: package store cut short" % utoc)
+    ids = list(struct.unpack_from("<%dQ" % count, header, STORE_IDS))
+    wanted = [(name, int.from_bytes(c.chunk_ids[i][:8], "little")) for name, i in chunks]
+    new = moved_ids(ids, wanted, utoc)
+    changed = [k for k in range(count) if new[k] != ids[k]]
+    first, last = changed[0], changed[-1] + 1
+    lo = STORE_IDS + 8 * first
+    old = struct.pack("<%dQ" % (last - first), *ids[first:last])
+    data = struct.pack("<%dQ" % (last - first), *new[first:last])
+    try:
+        pieces = c.raw_ranges(head, lo, len(data))
+    except ValueError as e:
+        raise Error("%s: package store: %s" % (utoc, e)) from None
+    files = o2n_iostore.partition_paths(utoc, max(part for part, _, _ in pieces) + 1)
+    ranges, pos = [], 0
+    for part, at, n in pieces:
+        with open(os.path.join(romfs, files[part]), "rb") as f:
+            size = os.fstat(f.fileno()).st_size
+            f.seek(at)
+            original = f.read(min(n, o2n_movies.CHECK))
+        if original != old[pos : pos + len(original)]:
+            raise Error(
+                "%s: package store bytes at +0x%x are not where its table says" % (utoc, at)
+            )
+        ranges.append(
+            {
+                "path": files[part],
+                "file_size": size,
+                "offset": at,
+                "data": data[pos : pos + n],
+                "check": o2n_movies.fnv64(original),
+            }
+        )
+        pos += n
     return ranges
 
 
@@ -411,8 +710,16 @@ def make_pack(romfs: str, cvars_path: str, out: str) -> dict:
         }
         for at, d in pieces
     ]
-    blocked = block_ranges(romfs, cv.utoc, cv.block) if cv.block else []
-    o2n_movies.write_pack(out, ranges + blocked)
+    extra, blocked, shrunk = [], [], []
+    if cv.utoc:
+        extra, blocked, shrunk = container_ranges(romfs, cv.utoc, cv.block, cv.shrink)
+    count = len(ranges) + len(extra)
+    if count > MAX_RANGES:
+        raise Error(
+            "the pack would hold %d ranges, more than the %d the runtime reads: shrink or block "
+            "fewer packages" % (count, MAX_RANGES)
+        )
+    o2n_movies.write_pack(out, ranges + extra)
     return {
         "changes": changes,
         "ini": cv.ini,
@@ -420,17 +727,19 @@ def make_pack(romfs: str, cvars_path: str, out: str) -> dict:
         "new": len(new),
         "used": len(data),
         "room": limit - start,
-        "ranges": len(ranges) + len(blocked),
+        "ranges": count,
         "size": os.path.getsize(out),
-        "blocked": [(r["path"], r["name"], r["chunk"]) for r in blocked],
+        "blocked": blocked,
+        "shrunk": shrunk,
     }
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description="Sets cvars in a UE pak's device profile ini (from a profile's cvars.ini), "
-        "optionally keeps packages of an IoStore container from loading (block =), and writes "
-        "the changed bytes as a RomFS overlay pack (movies.pack)."
+        "optionally keeps packages of an IoStore container from loading (block =) and stores "
+        "one-level textures of it at half size (shrink =), and writes the changed bytes as a "
+        "RomFS overlay pack (movies.pack)."
     )
     ap.add_argument("romfs", help="the dump's romfs folder")
     ap.add_argument("cvars", help="the profile's cvars.ini")
@@ -452,6 +761,22 @@ def main(argv: list[str] | None = None) -> int:
     )
     for utoc, name, chunk in r["blocked"]:
         print("o2n_cvarpack: %s: %s blocked (chunk %d)" % (utoc, name, chunk))
+    for s in r["shrunk"]:
+        print(
+            "o2n_cvarpack: %s: %s shrunk %dx%d -> %dx%d, %d -> %d bytes, %d of its blocks' %d"
+            % (
+                s.utoc,
+                s.name,
+                s.width,
+                s.height,
+                s.new_width,
+                s.new_height,
+                s.old_size,
+                s.new_size,
+                s.used,
+                s.room,
+            )
+        )
     print("o2n_cvarpack: %s: %d ranges, %d bytes" % (a.out, r["ranges"], r["size"]))
     return 0
 

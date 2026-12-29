@@ -1,6 +1,8 @@
 import os
+import struct
 import tempfile
 import unittest
+import zlib
 from pathlib import Path
 
 from tests.iostore_build import (
@@ -18,6 +20,52 @@ from tests.paths import add_tool_paths
 add_tool_paths()
 
 import o2n_iostore
+
+METHOD_COUNT_AT = 36
+
+
+def toc_layout(toc: bytes) -> tuple[int, int, int, int, int]:
+    header_size, entries, blocks, _, count, length = struct.unpack_from("<6I", toc, 20)
+    blocks_at = header_size + 22 * entries
+    return blocks_at, blocks, blocks_at + 12 * blocks, count, length
+
+
+def rename_methods(utoc: str, names: list[str], length: int) -> None:
+    toc = bytearray(Path(utoc).read_bytes())
+    _, _, names_at, count, old = toc_layout(toc)
+    table = b"".join(name.encode().ljust(length, b"\0") for name in names)
+    if len(table) != count * old:
+        raise AssertionError("the method names take %d bytes, not %d" % (len(table), count * old))
+    toc[METHOD_COUNT_AT : METHOD_COUNT_AT + 8] = struct.pack("<II", len(names), length)
+    toc[names_at : names_at + len(table)] = table
+    Path(utoc).write_bytes(bytes(toc))
+
+
+def restore_blocks(utoc: str, blocks, method: int, encode) -> None:
+    toc = bytearray(Path(utoc).read_bytes())
+    blocks_at = toc_layout(toc)[0]
+    ucas = Path(utoc).with_suffix(".ucas")
+    data = bytearray(ucas.read_bytes())
+    for i in blocks:
+        at = blocks_at + 12 * i
+        where = int.from_bytes(toc[at : at + 5], "little")
+        stored = int.from_bytes(toc[at + 5 : at + 8], "little")
+        size = int.from_bytes(toc[at + 8 : at + 11], "little")
+        raw = bytes(data[where : where + stored])
+        plain = raw[2:] if toc[at + 11] else raw[:size]
+        new = encode(plain)
+        data += bytes(-len(data) % 16)
+        entry = len(data).to_bytes(5, "little") + len(new).to_bytes(3, "little")
+        toc[at : at + 12] = entry + size.to_bytes(3, "little") + bytes([method])
+        data += new
+    ucas.write_bytes(bytes(data))
+    Path(utoc).write_bytes(bytes(toc))
+
+
+def chunk_blocks(utoc: str, index: int) -> range:
+    with o2n_iostore.Container(utoc) as c:
+        offset, length = c.span(index)
+        return range(offset // c.block_size, (offset + length - 1) // c.block_size + 1)
 
 
 class ContainerTest(unittest.TestCase):
@@ -81,10 +129,71 @@ class ContainerTest(unittest.TestCase):
             o2n_iostore.Container(utoc)
 
     def test_other_compression_is_refused_on_read(self):
-        utoc = write_container(self.base, [(chunk_id(1, 8), b"xyz")], method="Zlib")
+        utoc = write_container(self.base, [(chunk_id(1, 8), b"xyz")], method="LZ4")
         with o2n_iostore.Container(utoc) as c:
-            with self.assertRaisesRegex(ValueError, "Zlib"):
+            with self.assertRaisesRegex(ValueError, "LZ4"):
                 c.read(0)
+
+    def test_method_names_are_read_with_their_length(self):
+        utoc = write_container(self.base, [(chunk_id(1, 8), b"xyz")], method="Oodle")
+        rename_methods(utoc, ["Oodle", "Zlib"], 16)
+        blocks_at, _, names_at, _, _ = toc_layout(Path(utoc).read_bytes())
+        with o2n_iostore.Container(utoc) as c:
+            self.assertEqual(c.methods, ["Oodle", "Zlib"])
+            self.assertEqual(c.method_length, 16)
+            self.assertEqual((c.blocks_at, c.names_at), (blocks_at, names_at))
+            self.assertEqual(c.spans_at, 144 + 12)
+            self.assertEqual(c.read(0), b"xyz")
+
+    def test_reads_zlib_blocks_next_to_oodle(self):
+        data = pattern(300, 4)
+        utoc = write_container(self.base, [(chunk_id(1, 8), data)], block_size=64, method="Oodle")
+        rename_methods(utoc, ["Oodle", "Zlib"], 16)
+        restore_blocks(utoc, [1, 3], 2, zlib.compress)
+        restore_blocks(utoc, [4], 0, bytes)
+        with o2n_iostore.Container(utoc) as c:
+            self.assertEqual([c.block_entry(i)[3] for i in range(5)], [1, 2, 1, 2, 0])
+            self.assertEqual(c.block_entry(4)[1:3], (300 - 256, 300 - 256))
+            self.assertEqual(c.raw_block(1), zlib.compress(data[64:128]))
+            self.assertEqual(c.block(3), data[192:256])
+            self.assertEqual(c.read(0), data)
+
+    def test_bad_zlib_blocks_are_refused(self):
+        data = pattern(100, 4)
+        cases = {
+            "cut short": lambda p: zlib.compress(p)[:-1],
+            "trailing bytes": lambda p: zlib.compress(p) + b"\0",
+            "wrong size": lambda p: zlib.compress(p + b"x"),
+            "not zlib": lambda p: bytes(len(p)),
+        }
+        for name, encode in cases.items():
+            with self.subTest(name):
+                utoc = write_container(self.base, [(chunk_id(1, 8), data)], method="Oodle")
+                rename_methods(utoc, ["Oodle", "Zlib"], 16)
+                restore_blocks(utoc, [0], 2, encode)
+                with o2n_iostore.Container(utoc) as c:
+                    with self.assertRaisesRegex(ValueError, "block 0.*Zlib"):
+                        c.read(0)
+
+    def test_overlay_replaces_bytes_of_the_table_and_a_partition(self):
+        chunks = [(chunk_id(1, 9), pattern(100, 5)), (chunk_id(2, 9), pattern(150, 6))]
+        utoc = write_container(self.base, chunks, block_size=64, partition_size=128)
+        with o2n_iostore.Container(utoc) as c:
+            span = c.spans_at + 5
+            self.assertEqual(c.span(1), (128, 150))
+        overlay = {
+            os.path.join(self.dir, ".", "game.utoc"): [(span, (90).to_bytes(5, "big"))],
+            self.base + "_s1.ucas": [(1, b"\xff\xfe"), (70, b"\xfd")],
+        }
+        with o2n_iostore.Container(utoc, overlay) as c:
+            self.assertEqual(c.span(0), (0, 90))
+            self.assertEqual(c.read(0), chunks[0][1][:90])
+            want = bytearray(chunks[1][1])
+            want[1:3] = b"\xff\xfe"
+            want[70] = 0xFD
+            self.assertEqual(c.read(1), bytes(want))
+        with o2n_iostore.Container(utoc) as c:
+            self.assertEqual([c.read(i) for i in range(2)], [d for _, d in chunks])
 
     def test_missing_partition_is_refused(self):
         utoc = write_container(self.base, [(chunk_id(1, 8), b"x")])
