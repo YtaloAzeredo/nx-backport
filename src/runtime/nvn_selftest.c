@@ -3288,7 +3288,9 @@ static bool run(uint32_t *pixel)
     {
         const char *lstep = "start";
         uint32_t lgot = 0;
-        if (rawlate_test(&dev, &lstep, &lgot)) {
+        bool late_ok = rawlate_test(&dev, &lstep, &lgot);
+        o2n_nvn_raw_twice_reset();
+        if (late_ok) {
             O2N_INFO("NVN self-test: Switch 2 tiled data written into a CPU-visible texture after "
                      "init with no flush is converted at a submit (written again, in part, and "
                      "over data converted at init)");

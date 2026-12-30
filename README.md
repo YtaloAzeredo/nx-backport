@@ -43,13 +43,18 @@ em [ORIGIN.md](ORIGIN.md).
   arena do Togen que importam as mesmas cinemáticas e os níveis das outras
   regiões (Factory, Deep Matter Caves, Secret Gardens, Frozen Depths, Togen e
   outras), uns 460 MiB da carga da partida. Essas regiões ficam vazias; a
-  área seguinte, o voo de saída do Settlement, continua. As 146 texturas de interface grandes ficam com metade da
-  largura e da altura (`shrink =`): ocupam um quarto da memória, o que deve
-  poupar uns 250 MiB do que a partida mantinha vivo. Ele também reduz as
-  texturas da simulação de partículas na GPU para 512×512 e desliga os
-  distance fields das malhas (sombras distantes, campo global usado por
-  partículas e materiais): o atlas deles crescia de 64 para 128 MiB no meio
-  da carga e derrubava a partida.
+  área seguinte, o voo de saída do Settlement, continua. As 146 texturas de
+  interface grandes ficam com metade da largura e da altura (`shrink =`):
+  ocupam um quarto da memória, o que deve poupar uns 250 MiB do que a
+  partida mantinha vivo. Ele também reduz as texturas da simulação de
+  partículas na GPU para 512×512 e desliga os distance fields das malhas
+  (sombras distantes, campo global usado por partículas e materiais): o
+  atlas deles crescia de 64 para 128 MiB no meio da carga e derrubava a
+  partida. Para a partida rodar mais leve, usa uma só cascata de sombra,
+  tira o SSAO e encurta a distância de desenho, das luzes e dos níveis de
+  detalhe. A opção "Occlusion queries" (ligada) evita que a partida congele
+  logo depois da abertura, quando uma consulta de oclusão espera por um
+  trabalho que ainda não foi enviado.
 
 ## Requisitos
 

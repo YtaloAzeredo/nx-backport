@@ -335,6 +335,16 @@ O `CHANGELOG.md` é o histórico do Ounce2NX até a 0.1.6, mantido como está.
   novo, em parte e sobre dados convertidos no init, e confere a conversão;
   se falhar, a varredura fica desligada naquela execução. O log mostra as
   conversões, o tempo das varreduras e as candidatas não vigiadas.
+  Desde a rodada 20 o log também conta as páginas trocadas uma segunda vez
+  num envio, que é o sinal de uma página escrita pela metade convertida
+  cedo demais. As 32 primeiras saem numa linha cada, com a textura, a
+  página e o tempo desde a troca anterior. As 16 primeiras vigias
+  interrompidas por uma escrita da GPU ou por uma textura por cima também
+  saem numa linha cada, e o resumo da varredura sai a cada linha de status
+  em que um contador mudou. A conta das páginas fica em funções puras
+  (`include/o2n/rawpage.h`, `src/common/rawpage.c`), testadas no
+  computador por `tests/test_rawpage.py` com o harness `tests/c/rawpage.c`;
+  a memória é fixa, sem alocação na varredura.
 - **Runtime, dump de draws (`drawdump.txt`):** o dump passa a levar os
   storage buffers que um shader acha por descritores num uniform buffer
   (tipo de memória 9, `DD_MEM_SSBO_DESC`, até 256 KiB cada, com a binding
@@ -400,16 +410,47 @@ O `CHANGELOG.md` é o histórico do Ounce2NX até a 0.1.6, mantido como está.
     `tests/test_layout_load.py` compila o `layout.c` no computador, com o
     harness `tests/c/layout_load.c`, e confere que a área do arquivo fica
     depois de todas as imagens e cabe no extra;
-  - a arena da GPU cresce de 2 em 2 MiB em vez de 8 em 8 (`GPU_ARENA_STEP`)
-    e o anel de comandos da primeira fila tem 8 MiB em vez de 16
-    (`RING_SLICES` em `src/runtime/nvn_dk.c`); o Orbitals usa até 4 MiB de
-    comandos por quadro;
+  - a arena da GPU cresce de 2 em 2 MiB em vez de 8 em 8 (`GPU_ARENA_STEP`
+    em `src/runtime/nvn_dk.c`). O anel de comandos da primeira fila também
+    caiu de 16 para 8 MiB (`RING_SLICES`), mas voltou a 16 na rodada 20: na
+    partida o Orbitals gera uns 16 MiB de comandos por quadro, e com 8 MiB o
+    serviço gráfico esperava de 97 a 144 ms pela GPU um quadro sim, outro
+    não. O anel sai do heap do runtime, que chegou no máximo a 43,8 dos
+    64 MiB, e não da memória do jogo;
   - chave nova de título `system_resource_mib` no `profile.ini`
     (`scripts/pack-game.py`, `scripts/o2n_profile.py`, `docs/profile.md`):
     a memória do kernel para as tabelas de páginas do jogo, que sai da
     memória que o jogo pode mapear. O padrão continua 48 MiB, o do
     `config/game.npdm.json`; o Orbitals usou no máximo 7 e pede 24. Testes em
     `tests/test_pack_npdm.py` e `tests/test_profiles.py`.
+- **Orbitals, trava logo depois da abertura (rodada 20, novo):** na rodada
+  19 a partida carregou, o vídeo de abertura tocou e o jogo congelou no
+  quadro 4071, com a GPU parada. O relatório de trava (`src/runtime/stall.c`)
+  mostrou um impasse entre tarefas do próprio UE. Uma tarefa de visibilidade
+  pede o resultado de uma consulta de oclusão e espera por ele
+  (`GetRenderQueryResult` do NVN2RHI com bWait). A consulta ainda não tinha
+  sido enviada pela thread do RHI, então o NVN2RHI esvazia a thread do RHI a
+  partir dessa tarefa (`ImmediateFlush`) e espera a última tarefa dela. Essa
+  tarefa depende do quadro de que a própria tarefa de visibilidade faz
+  parte, e a thread do jogo espera esse quadro. A 7 fps a thread do RHI
+  fica para trás, e o caso que no Switch 2 é raro passa a acontecer. O
+  patch `games/orbitals/patches/render-query.ini` (opção `render_query`,
+  ligada) faz a consulta ainda não enviada responder "não pronta", que o UE
+  trata como visível; consultas já enviadas continuam esperando como antes.
+- **Orbitals, desempenho na partida (rodada 20, novo):** a partida rodava a
+  7 fps com a GPU ocupada o quadro todo. O `cvars.ini` passa a usar uma
+  cascata de sombra em vez de duas, menos sombras de objetos pequenos e
+  distantes, nenhum SSAO, metade da distância das luzes, 60% da distância de
+  desenho e níveis de detalhe das malhas mais cedo (o dobro no dock, o
+  triplo no portátil).
+- **Runtime, log da partida lenta (rodada 20, novo):** a linha de cada
+  quadro de 100 ms ou mais só saía para os 16 primeiros de cada resumo de
+  600 quadros, e o resumo só sai no fim dos 600 ou quando o jogo vai para a
+  HOME. A 7 fps, a partida da rodada 19 ficou sem nenhuma linha depois do
+  quadro 3621. Agora também sai a linha de cada quadro lento de número
+  múltiplo de 30 (`FP_HITCH_EVERY` em `src/runtime/nvn_dk.c`), e o primeiro
+  relatório de trava escreve o resumo dos quadros desde o último
+  (`o2n_nvn_window_flush`, chamada em `report` de `src/runtime/stall.c`).
 - **Runtime, memória dos pools:** o censo de texturas e buffers por pool só
   aparecia no log de jogos com memória preguiçosa. Agora a lista das maiores
   texturas vem com o total de todos os pools (texturas e buffers vivos,

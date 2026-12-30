@@ -1517,6 +1517,7 @@ void o2n_nvn_block_size(uint32_t format, uint32_t *bw, uint32_t *bh);
    (nvn.c). */
 void o2n_nvn_nocpu_sweep(void);
 bool o2n_nvn_raw_sweep(void);
+void o2n_nvn_raw_twice_reset(void);
 #define RAW_SWEEP_EVERY_NS 8000000ull
 extern uint8_t g_nvn_raw_sweep;
 /* Service thread, pool_block of a finalized pool after its GPU blocks are

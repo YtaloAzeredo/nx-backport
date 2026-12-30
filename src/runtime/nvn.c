@@ -40,6 +40,7 @@
 #include "o2n/levelshift.h"
 #include "o2n/livesize.h"
 #include "o2n/pgate.h"
+#include "o2n/rawpage.h"
 #include "o2n/rpace.h"
 #include "o2n/util.h"
 
@@ -1503,6 +1504,7 @@ typedef struct {
     uint64_t seen;
     uint8_t hot;
     bool moved;
+    uint32_t twice;
 } RawTex;
 
 /* Storage converted whole, at init (raw_init) or by the game's flushes
@@ -1536,6 +1538,15 @@ static O2nSpin g_raw_lock = O2N_SPIN_INIT;
 #define RAW_SWEEP_BYTES (1u << 20)
 static uint32_t g_raw_fp[RAW_FP_MAX];
 static uint16_t g_raw_fp_new[RAW_FP_MAX];
+static uint64_t g_raw_page_swapped[O2N_RAWPAGE_WORDS(RAW_FP_MAX)],
+    g_raw_page_init[O2N_RAWPAGE_WORDS(RAW_FP_MAX)];
+static uint16_t g_raw_page_when[RAW_FP_MAX];
+static O2nRawPages g_raw_pages = {g_raw_page_swapped, g_raw_page_init, g_raw_page_when,
+                                  RAW_FP_MAX};
+#define RAW_TWICE_LOG 32u
+#define RAW_STOP_LOG 16u
+static uint64_t g_raw_twice_swap, g_raw_twice_soon, g_raw_twice_init, g_raw_twice_tex,
+    g_raw_stop_other, g_raw_stop_own;
 static uint32_t g_raw_fp_used, g_raw_cursor, g_raw_cold, g_raw_cold_page, g_raw_hot;
 static uint64_t g_raw_late, g_raw_late_bytes, g_raw_late_logged, g_raw_unwatched,
     g_raw_overlapped, g_raw_gpu_over, g_raw_sweeps, g_raw_sweep_ticks, g_raw_sweep_max;
@@ -1554,6 +1565,7 @@ static uint32_t raw_pool_ix(uint32_t slot)
 static uint64_t g_raw_made, g_raw_done, g_raw_partial, g_raw_bytes, g_raw_gone, g_raw_full,
     g_raw_split, g_raw_alias, g_raw_copies;
 static uint64_t g_raw_logged; /* g_raw_done when the last summary was written */
+static uint64_t g_raw_counts_logged, g_raw_twice_logged;
 static uint64_t g_raw_init_logged; /* inits counted then (raw_init) */
 
 /* Exchanges the 32-byte chunks at +32 and +64 of every 128 bytes; whether
@@ -1779,6 +1791,7 @@ static void raw_fp_pack(void)
             g_raw_fp_new[w + j] = g_raw_fp_new[e->fp0 + j];
             __asm__ volatile("" ::: "memory");
         }
+        o2n_rawpage_move(&g_raw_pages, w, e->fp0, e->npages);
         e->fp0 = w;
         w += e->npages;
     }
@@ -1802,6 +1815,29 @@ static uint32_t raw_page_fp(const RawTex *e, uint32_t k)
     return (uint32_t)(h ^ (h >> 32)) | 1u;
 }
 
+static uint16_t raw_clock(void)
+{
+    return o2n_rawpage_clock(armTicksToNs(armGetSystemTick()) / 1000000ull);
+}
+
+static void raw_stop_note(const RawTex *e, const NvnTex *t)
+{
+    bool own = e->slot == t->slot;
+    g_raw_stop_own += own;
+    g_raw_stop_other += !own;
+    if (g_raw_stop_own + g_raw_stop_other > RAW_STOP_LOG) {
+        return;
+    }
+    const NvnTexHost *h = nvn_tex_host(e->slot);
+    O2N_INFO("NVN: texture %u (format 0x%x, %ux%u; pool %u + 0x%lx, 0x%lx bytes): watch "
+             "stopped by texture %u (format 0x%x, %dx%d, flags 0x%x; + 0x%lx, 0x%lx bytes), GPU "
+             "write or image",
+             e->slot, h ? h->format : 0, h ? h->width : 0, h ? h->height : 0, e->pool_slot,
+             (unsigned long)e->base, (unsigned long)(e->end - e->base), t->slot, t->format,
+             t->width, t->height, t->flags, (unsigned long)t->off,
+             (unsigned long)t->storage_size);
+}
+
 static void raw_unwatch_over(const NvnTex *t)
 {
     const NvnPool *p = t ? t->pool : NULL;
@@ -1821,6 +1857,7 @@ static void raw_unwatch_over(const NvnTex *t)
             e->npages = 0;
             e->hot = 0;
             g_raw_gpu_over++;
+            raw_stop_note(e, t);
         }
     }
     o2n_spin_unlock(&g_raw_lock);
@@ -1856,9 +1893,14 @@ static void raw_watch(const NvnTex *t)
         e->fp0 = g_raw_fp_used;
         e->npages = np;
         g_raw_fp_used += np;
+        uint16_t now = raw_clock();
         for (uint32_t k = 0; k < np; k++) {
             g_raw_fp[e->fp0 + k] = raw_page_fp(e, k);
             g_raw_fp_new[e->fp0 + k] = 0;
+            o2n_rawpage_set(&g_raw_pages, e->fp0 + k, 1,
+                            e->at_init && g_raw_fp[e->fp0 + k] ? O2N_RAWPAGE_AFTER_INIT
+                                                               : O2N_RAWPAGE_NEW,
+                            now);
         }
         uint64_t sig = 0;
         e->seen = raw_sig_mapped(e->mem + e->off, e->end - e->off, &sig) ? sig : 0;
@@ -1934,6 +1976,33 @@ static void raw_cooled(RawTex *e)
     }
 }
 
+static void raw_page_swapped(RawTex *e, uint32_t k)
+{
+    uint32_t since = 0;
+    uint32_t was = o2n_rawpage_swap(&g_raw_pages, e->fp0 + k, raw_clock(), &since);
+    if (was == O2N_RAWPAGE_NEW) {
+        return;
+    }
+    if (was == O2N_RAWPAGE_AFTER_INIT) {
+        g_raw_twice_init++;
+    } else {
+        g_raw_twice_swap++;
+        g_raw_twice_soon += since < 1000u;
+    }
+    if (!e->twice++) {
+        g_raw_twice_tex++;
+    }
+    if (g_raw_twice_init + g_raw_twice_swap > RAW_TWICE_LOG) {
+        return;
+    }
+    const NvnTexHost *t = nvn_tex_host(e->slot);
+    O2N_INFO("NVN: texture %u (format 0x%x, %ux%u; pool %u + 0x%lx, 0x%lx bytes): page %u of %u "
+             "swapped again at a submit, %u ms after its %s",
+             e->slot, t ? t->format : 0, t ? t->width : 0, t ? t->height : 0, e->pool_slot,
+             (unsigned long)e->base, (unsigned long)(e->end - e->base), k, e->npages, since,
+             was == O2N_RAWPAGE_AFTER_INIT ? "conversion at init" : "last swap or flush");
+}
+
 static bool raw_scan(RawTex *e, uint32_t *pages, uint64_t *bytes)
 {
     uint8_t *s = e->mem + e->off;
@@ -1969,6 +2038,7 @@ static bool raw_scan(RawTex *e, uint32_t *pages, uint64_t *bytes)
             *was = 0;
             g_raw_late_bytes += len;
             moved = e->moved = true;
+            raw_page_swapped(e, k);
         } else {
             *was = raw_fp16(fp);
             e->waiting++;
@@ -2011,12 +2081,26 @@ static void raw_refresh(RawTex *e, uint64_t a, uint64_t b)
         return;
     }
     uint32_t k0 = (uint32_t)((a - e->off) / RAW_PAGE), k1 = (uint32_t)((b - 1 - e->off) / RAW_PAGE);
+    uint16_t now = raw_clock();
     for (uint32_t k = k0; k <= k1 && k < e->npages; k++) {
         g_raw_fp[e->fp0 + k] = raw_page_fp(e, k);
         g_raw_fp_new[e->fp0 + k] = 0;
+        o2n_rawpage_set(&g_raw_pages, e->fp0 + k, 1, O2N_RAWPAGE_AFTER_SWAP, now);
     }
     uint64_t sig = 0;
     e->seen = raw_sig_mapped(e->mem + e->off, e->end - e->off, &sig) ? sig : e->seen;
+}
+
+void o2n_nvn_raw_twice_reset(void)
+{
+    o2n_spin_lock(&g_raw_lock);
+    g_raw_twice_swap = g_raw_twice_soon = g_raw_twice_init = g_raw_twice_tex = 0;
+    g_raw_stop_other = g_raw_stop_own = 0;
+    g_raw_twice_logged = 0;
+    for (uint32_t i = 0; i < g_raw_n; i++) {
+        g_raw[i].twice = 0;
+    }
+    o2n_spin_unlock(&g_raw_lock);
 }
 
 bool o2n_nvn_raw_sweep(void)
@@ -2408,13 +2492,29 @@ static void raw_summary(bool final)
              sweep_us = armTicksToNs(g_raw_sweep_ticks) / 1000ull,
              sweep_max_us = armTicksToNs(g_raw_sweep_max) / 1000ull;
     uint32_t left = g_raw_n, fp_used = g_raw_fp_used;
-    show = show || (!final && idone + iagain != g_raw_init_logged);
-    bool show_late =
-        late != g_raw_late_logged || (final && (late || unwatched || overlapped || gpu_over));
+    uint64_t twice_swap = g_raw_twice_swap, twice_soon = g_raw_twice_soon,
+             twice_init = g_raw_twice_init, twice_tex = g_raw_twice_tex,
+             stop_other = g_raw_stop_other, stop_own = g_raw_stop_own;
+    uint64_t counts = made + gone + full + overlapped + gpu_over;
+    uint64_t twice = twice_swap + twice_init + stop_other + stop_own;
+    bool counts_new = !final && counts != g_raw_counts_logged;
+    show = show || (!final && idone + iagain != g_raw_init_logged) || counts_new;
+    bool show_late = late != g_raw_late_logged || counts_new ||
+                     (final && (late || unwatched || overlapped || gpu_over));
+    bool show_twice = twice != g_raw_twice_logged || (final && (twice || late));
     g_raw_logged = done;
     g_raw_init_logged = idone + iagain;
     g_raw_late_logged = late;
+    g_raw_counts_logged = counts;
+    g_raw_twice_logged = twice;
     o2n_spin_unlock(&g_raw_lock);
+    if (show_twice) {
+        O2N_INFO("NVN: tiled pages swapped again at submits: %lu after a swap or flush (%lu "
+                 "within 1 s), %lu after init, in %lu textures; watches stopped by a GPU write or "
+                 "an image: %lu by another texture, %lu by its own",
+                 (unsigned long)twice_swap, (unsigned long)twice_soon, (unsigned long)twice_init,
+                 (unsigned long)twice_tex, (unsigned long)stop_other, (unsigned long)stop_own);
+    }
     if (show_late) {
         O2N_INFO("NVN: tiled CPU data written after init: %lu conversions at submits (%lu MiB; "
                  "%lu sweeps, %lu us in all, longest %lu us); not watched: %lu over another, "

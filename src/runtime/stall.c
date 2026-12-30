@@ -514,6 +514,8 @@ static void log_snap(const Snap *s, const char *who)
 }
 
 /* The report's body; the caller logs its first line. */
+static bool g_window_flushed;
+
 static void report(void)
 {
     /* The SVCs of the last status interval, largest first. */
@@ -556,6 +558,12 @@ static void report(void)
         uint32_t rc = o2n_gfx_run(o2n_nvn_health, NULL, 20000);
         if (rc) {
             O2N_INFO("stall: the graphics service did not answer (0x%x)", rc);
+        } else if (!g_window_flushed) {
+            g_window_flushed = true;
+            rc = o2n_gfx_run(o2n_nvn_window_flush, NULL, 20000);
+            if (rc) {
+                O2N_INFO("stall: no frame pacing summary of the last frames (0x%x)", rc);
+            }
         }
     }
 

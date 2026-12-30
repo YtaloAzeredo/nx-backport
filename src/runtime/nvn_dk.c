@@ -6806,7 +6806,7 @@ void o2n_nvn_set_swapchain_images(uint32_t n)
    RING_SLICES_SMALL slices (4 MiB), 36 MiB less in all. A queue that runs
    out waits for the GPU to pass its oldest slice; the frame pacing summary
    gives that wait ("other submits waited"). */
-#define RING_SLICES 32
+#define RING_SLICES 64
 #define RING_SLICES_SMALL 16
 #define RING_SLICE (256u << 10)
 #define QB_OLD 8 /* replaced QueueBlock blocks a queue keeps until it closes */
@@ -19543,6 +19543,7 @@ _Static_assert(FP_PROBE_BACK < FP_RING - FP_LAG, "FP_PROBE_BACK frames stay in t
 #define FP_PARTIAL_MIN 60u /* the fewest frames o2n_nvn_window_flush sums up */
 #define FP_HITCH_MS 100u
 #define FP_HITCH_LINES 16u /* long-frame lines in each FP_WINDOW */
+#define FP_HITCH_EVERY 30u
 /* The game SVCs the report counts by number: the lock, the address waits of
    light events and job queues, and yields. */
 #define FP_SVC_KINDS 5u
@@ -22388,7 +22389,7 @@ static void fp_read(uint64_t r)
         }
         pgate_note(b->group, took_us, need_us, fewer_us, gpu_us, cpu_us, svc_us);
     }
-    if (ms >= FP_HITCH_MS && g_fp.hitches < FP_HITCH_LINES) {
+    if (ms >= FP_HITCH_MS && (g_fp.hitches < FP_HITCH_LINES || r % FP_HITCH_EVERY == 0)) {
         g_fp.hitches++;
         uint32_t top = fp_top_op(d_nc, NULL, 0);
         uint64_t b10 = late ? 0 : fp_gpu_x10(busy);
@@ -22524,8 +22525,8 @@ static void fp_present(uint32_t qslot)
         O2N_INFO("NVN: frame pacing: GPU timestamps around each submit of queue %u and at its "
                  "render-target binds; a summary "
                  "every %u frames, lines for each frame of %u ms or more (the first %u of each "
-                 "summary)",
-                 qslot, FP_WINDOW, FP_HITCH_MS, FP_HITCH_LINES);
+                 "summary, then those whose number is a multiple of %u)",
+                 qslot, FP_WINDOW, FP_HITCH_MS, FP_HITCH_LINES, FP_HITCH_EVERY);
     }
     if (qslot != g_fp.q) {
         g_fp.q = qslot;
