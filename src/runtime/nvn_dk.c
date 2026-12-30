@@ -11467,7 +11467,7 @@ enum {
 #define DD_C2_BYTES (64u << 10)
 #define DD_TEX_MAX 512u
 #define DD_TEX_BYTES (8u << 20)
-#define DD_TEX_TOTAL (48ull << 20) /* all of a dump's texels: the card write stalls the game */
+#define DD_TEX_TOTAL (96ull << 20) /* all of a dump's texels: the card write stalls the game */
 #define DD_TEX_SMALL (1u << 20)    /* read back before the bigger ones */
 enum {
     DD_MEM_INDEX = 1,
@@ -11514,6 +11514,7 @@ typedef struct {
     uint32_t slot, w, h, fmt;
     uint64_t gpu;
     uint64_t last; /* g_dd.tex_seq at its last use */
+    bool drawn;
 } DdTex;
 
 /* While a triggered dump waits: the last DD_RING writes and program binds
@@ -11667,7 +11668,7 @@ static uint32_t texels(uint32_t slot, bool read, const NvnView *view, const NvnC
 
 /* A texture a dumped draw read or drew into, for the read-back at the end:
    the list keeps the DD_TEX_MAX used last. */
-static void dd_tex_add(uint32_t slot)
+static void dd_tex_add(uint32_t slot, bool drawn)
 {
     const NvnTexHost *h = slot ? nvn_tex_host(slot) : NULL;
     if (!h || !h->ok || h->buffer) {
@@ -11679,13 +11680,14 @@ static void dd_tex_add(uint32_t slot)
         DdTex *t = &g_dd.tex[i];
         if (t->slot == slot && t->w == h->width && t->h == h->height && t->fmt == h->format) {
             t->last = seq;
+            t->drawn |= drawn;
             return;
         }
         if (t->last < g_dd.tex[oldest].last) {
             oldest = i;
         }
     }
-    DdTex e = {slot, h->width, h->height, h->format, h->gpu, seq};
+    DdTex e = {slot, h->width, h->height, h->format, h->gpu, seq, drawn};
     if (g_dd.ntex < DD_TEX_MAX) {
         g_dd.tex[g_dd.ntex++] = e;
     } else {
@@ -11709,15 +11711,16 @@ static void dd_texels(void)
        the one used last first: the bytes run out on the textures used
        first. */
     static uint16_t order[DD_TEX_MAX];
-    static bool big[DD_TEX_MAX];
+    static uint8_t rank[DD_TEX_MAX];
     for (uint32_t i = 0; i < g_dd.ntex; i++) {
         const DdTex *t = &g_dd.tex[i];
         const O2nNvnFormat *f = o2n_nvn_format(t->fmt);
         uint32_t bw = 1, bh = 1, bpb = f ? o2n_dk_format_block(f->image, &bw, &bh) : 0;
-        big[i] = (uint64_t)((t->w + bw - 1) / bw) * bpb * ((t->h + bh - 1) / bh) > DD_TEX_SMALL;
+        bool big = (uint64_t)((t->w + bw - 1) / bw) * bpb * ((t->h + bh - 1) / bh) > DD_TEX_SMALL;
+        rank[i] = t->drawn ? 0 : big ? 2 : 1;
         uint32_t j = i;
-        for (; j && (big[order[j - 1]] > big[i] ||
-                     (big[order[j - 1]] == big[i] && g_dd.tex[order[j - 1]].last < t->last));
+        for (; j && (rank[order[j - 1]] > rank[i] ||
+                     (rank[order[j - 1]] == rank[i] && g_dd.tex[order[j - 1]].last < t->last));
              j--) {
             order[j] = order[j - 1];
         }
@@ -11734,7 +11737,7 @@ static void dd_texels(void)
         struct {
             uint32_t slot, w, rows, h, fmt, bw, bh, bpb, full_w, full_h, flags, zero;
             uint64_t gpu;
-        } hd = {t->slot, t->w, 0, t->h, t->fmt, bw, bh, bpb, 0, 0, 0, 0, t->gpu};
+        } hd = {t->slot, t->w, 0, t->h, t->fmt, bw, bh, bpb, 0, 0, t->drawn ? 16u : 0u, 0, t->gpu};
         uint64_t row = bpb ? (uint64_t)((t->w + bw - 1) / bw) * bpb : 0;
         bool same = h && h->ok && h->width == t->w && h->height == t->h && h->format == t->fmt &&
                     h->gpu == t->gpu;
@@ -12542,7 +12545,7 @@ static void dd_record(const NvnQueueHost *q, uint32_t op, const void *pl, uint32
                                        ? NULL
                                        : nvn_reg_find(false, (uint32_t)(hd & 0xFFFFFu));
             if (e) {
-                dd_tex_add(e->slot);
+                dd_tex_add(e->slot, false);
             }
         }
         for (uint32_t k = 0; sh && sh->dk_stage == DkStage_Fragment && k < sh->nc2tex; k++) {
@@ -12552,13 +12555,13 @@ static void dd_record(const NvnQueueHost *q, uint32_t op, const void *pl, uint32
             uint32_t hd = ubo_tex(&q->rs, NVN_STAGE_FRAGMENT, sh, &sh->c2tex[k]);
             const NvnRegEntry *e = hd ? nvn_reg_find(false, hd & 0xFFFFFu) : NULL;
             if (e) {
-                dd_tex_add(e->slot);
+                dd_tex_add(e->slot, false);
             }
         }
     }
     if (q->rs.have_rt) {
         for (uint32_t i = 0; i < q->rs.last_rt.ncolor; i++) {
-            dd_tex_add(q->rs.last_rt.color[i].tex);
+            dd_tex_add(q->rs.last_rt.color[i].tex, true);
         }
     }
     g_dd.draws++;

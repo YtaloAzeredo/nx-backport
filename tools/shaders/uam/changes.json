@@ -93,6 +93,13 @@
         {"module": "neg_add"},
         {"module": "branch_to_start"}
       ]
+    },
+    {
+      "id": "fe581f699edf5ca4",
+      "what": "image atomics (imageAtomic*) on a bound image take the image handle in a register (SUATOM with the handle in Rc, as Mesa's nouveau does): with the handle as an immediate the instruction was no Maxwell instruction (opcode 0xea7 with bit 51 set; compare-and-swap became the bound form with its fields in the wrong bits), the lanes that ran it were lost without a channel error and nothing after it in the shader ran; every other shader compiles as before",
+      "rule": [
+        {"glsl": "imageAtomic"}
+      ]
     }
   ]
 }

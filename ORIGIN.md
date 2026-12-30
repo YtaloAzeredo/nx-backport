@@ -443,6 +443,13 @@ O `CHANGELOG.md` é o histórico do Ounce2NX até a 0.1.6, mantido como está.
   distantes, nenhum SSAO, metade da distância das luzes, 60% da distância de
   desenho e níveis de detalhe das malhas mais cedo (o dobro no dock, o
   triplo no portátil).
+- **Orbitals, saída em 1280×720 (rodada 21, novo):** o perfil base do
+  Switch 2 põe `r.setres=1920x1080`, e só a cena era menor (de 640×360 a
+  960×540, pelas porcentagens da resolução dinâmica). O pós-processamento,
+  a interface e a janela rodavam em 1080p, e o runtime ainda reduzia a
+  imagem para a tela de 720p. O `cvars.ini` passa a pôr `r.SetRes =
+  1280x720`, e as porcentagens vão para 50 a 75, de modo que a cena continua
+  de 640×360 a 960×540.
 - **Runtime, log da partida lenta (rodada 20, novo):** a linha de cada
   quadro de 100 ms ou mais só saía para os 16 primeiros de cada resumo de
   600 quadros, e o resumo só sai no fim dos 600 ou quando o jogo vai para a
@@ -451,6 +458,38 @@ O `CHANGELOG.md` é o histórico do Ounce2NX até a 0.1.6, mantido como está.
   múltiplo de 30 (`FP_HITCH_EVERY` em `src/runtime/nvn_dk.c`), e o primeiro
   relatório de trava escreve o resumo dos quadros desde o último
   (`o2n_nvn_window_flush`, chamada em `report` de `src/runtime/stall.c`).
+- **Runtime, texturas do Glitch capture (rodada 21, novo):** no fim do dump
+  de draws, o original lia de volta primeiro as texturas pequenas e depois
+  as usadas por último, até 48 MiB. No menu do Orbitals, as texturas
+  grandes de material gastavam a cota antes do G-buffer e da máscara de
+  sombra, justamente o que mostra por que a geometria opaca sai preta.
+  Agora vêm primeiro os alvos em que as draws do dump desenharam, depois as
+  pequenas e depois as grandes, até 96 MiB; o cabeçalho de cada textura
+  ganha a flag 16 para "desenhada pelo dump" (`dd_tex_add` e `dd_texels` em
+  `src/runtime/nvn_dk.c`). O comentário herdado de `dd_texels` ainda
+  descreve a ordem antiga.
+- **`tools/host/o2n_drawdump.py`, novo:** lê o `draw-dump.bin` no
+  computador: os registros em texto (`records`) e as texturas lidas de
+  volta (`textures`), em PNG nos formatos de cor (os HDR com tone mapping),
+  em DDS nos comprimidos em blocos e em bytes crus no resto. Testado por
+  `tests/test_drawdump.py` com dumps montados no teste.
+- **uam, atômicas de imagem (rodada 21, novo):** o uam do deko3d passa o
+  handle de uma imagem ligada como imediato em todas as instruções de
+  superfície. No SULD e no SUST esse formato existe; no SUATOM, não: o
+  opcode `0xea7` com o bit 51 ligado não é instrução do Maxwell, e o
+  compare-and-swap caía na forma ligada com os campos nos bits errados. As
+  lanes que chegavam nele sumiam sem erro no canal e nada depois dele no
+  shader rodava. No Orbitals, o compute que monta os InstanceIds da GPU
+  Scene (`3ad46f6159bdf982`) não escrevia nada, e as draws do base pass liam
+  IDs de instância fora da faixa: a geometria opaca saía preta. Agora toda
+  atômica de imagem carrega o handle do banco do driver num registrador
+  (SUATOM com o handle em Rc, como no nouveau do Mesa), em
+  `processSurfaceCoordsGM107` de
+  `mesa-imported/codegen/nv50_ir_lowering_nvc0.cpp`
+  (`tools/shaders/uam/o2n-uam.patch`). A versão nova (`fe581f699edf5ca4`)
+  entra em `tools/shaders/uam/changes.json` com a regra `imageAtomic`; os
+  outros shaders compilam igual. Testado por `tests/test_uam_suatom.py`,
+  que compila shaders montados no teste e confere a codificação.
 - **Runtime, memória dos pools:** o censo de texturas e buffers por pool só
   aparecia no log de jogos com memória preguiçosa. Agora a lista das maiores
   texturas vem com o total de todos os pools (texturas e buffers vivos,

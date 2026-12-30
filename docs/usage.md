@@ -298,3 +298,21 @@ python3 -I scripts/sdftp.py pull-logs --game <profile>
 
 Each game keeps its logs in `games/<folder>/logs/` on the SD card.
 `last.log` is the latest start, `prev.log` the one before.
+
+## Glitch capture
+
+**Glitch capture** in the game's **Troubleshooting** settings saves the
+frames on screen when both sticks of a controller are pressed in at once:
+once per start, and the picture freezes for a few seconds while the card
+is written. The capture is `logs/draw-dump.bin`: the GPU commands of two
+frames and the textures they used, the targets they drew into first. To
+read it on the computer:
+
+```bash
+python3 -I tools/host/o2n_drawdump.py records draw-dump.bin > records.txt
+python3 -I tools/host/o2n_drawdump.py textures draw-dump.bin textures/
+```
+
+`textures` writes colour formats as PNG (HDR ones tone mapped),
+block-compressed ones as DDS and the rest as raw bytes; `--slot N` keeps
+one texture.

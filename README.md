@@ -52,7 +52,8 @@ em [ORIGIN.md](ORIGIN.md).
   atlas deles crescia de 64 para 128 MiB no meio da carga e derrubava a
   partida. Para a partida rodar mais leve, usa uma só cascata de sombra,
   tira o SSAO e encurta a distância de desenho, das luzes e dos níveis de
-  detalhe. A opção "Occlusion queries" (ligada) evita que a partida congele
+  detalhe, e faz o pós-processamento e a interface em 1280×720 em vez de
+  1920×1080, com a cena no mesmo tamanho de antes. A opção "Occlusion queries" (ligada) evita que a partida congele
   logo depois da abertura, quando uma consulta de oclusão espera por um
   trabalho que ainda não foi enviado.
 

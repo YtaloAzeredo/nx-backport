@@ -318,9 +318,18 @@ index e9a9981..f5c18d3 100644
              default:
                 assert(!"unknown edge kind in CFG");
 diff --git a/mesa-imported/codegen/nv50_ir_lowering_nvc0.cpp b/mesa-imported/codegen/nv50_ir_lowering_nvc0.cpp
-index a3ff9a6..b655e50 100644
+index a3ff9a6..fb46d6d 100644
 --- a/mesa-imported/codegen/nv50_ir_lowering_nvc0.cpp
 +++ b/mesa-imported/codegen/nv50_ir_lowering_nvc0.cpp
+@@ -2553,7 +2553,7 @@ NVC0LoweringPass::processSurfaceCoordsGM107(TexInstruction *su)
+    }
+    if (su->tex.bindless)
+       handle = ind;
+-   else if (ind) // fincs-edit
++   else if (ind || su->op == OP_SUREDP) // fincs-edit
+       handle = loadTexHandle(ind, slot + 32);
+    else // fincs-edit
+       handle = bld.mkImm(prog->driver->io.texBindBase/4 + slot + 32); // fincs-edit
 @@ -2591,9 +2591,22 @@ NVC0LoweringPass::handleSurfaceOpGM107(TexInstruction *su)
  {
     processSurfaceCoordsGM107(su);
