@@ -1,5 +1,8 @@
 #include "o2n/s2audio.h"
 
+#include <switch/types.h>
+#include <switch/arm/counter.h>
+
 #include "o2n/log.h"
 #include "o2n/s2only.h"
 #include "o2n/util.h"
@@ -11,6 +14,8 @@
 #define MARK 0x4f324e53u
 #define EVENT_STATE 40u
 #define RC_UNAVAILABLE O2N_S2_AUDIO_DEVMGR_UNAVAILABLE
+#define REPORT_NS 10000000000ull
+#define ONSETS_SHOWN 32u
 
 #define ONCE(...)                                                                                  \
     do {                                                                                           \
@@ -19,58 +24,6 @@
             O2N_INFO(__VA_ARGS__);                                                                 \
         }                                                                                          \
     } while (0)
-
-void o2n_s2audio_ring_init(O2nS2Ring *r, int frames)
-{
-    uint32_t n = frames > 0 ? (uint32_t)frames / O2N_S2AUDIO_SLOT_FRAMES : 0;
-    if (n < O2N_S2AUDIO_SLOTS_MIN) {
-        n = O2N_S2AUDIO_SLOTS_MIN;
-    }
-    if (n > O2N_S2AUDIO_SLOTS_MAX) {
-        n = O2N_S2AUDIO_SLOTS_MAX;
-    }
-    r->slots = n;
-    r->head = 0;
-    r->queued = 0;
-    r->fill = 0;
-}
-
-uint32_t o2n_s2audio_ring_free(const O2nS2Ring *r)
-{
-    if (r->queued >= r->slots) {
-        return 0;
-    }
-    return (r->slots - r->queued) * O2N_S2AUDIO_SLOT_FRAMES - r->fill;
-}
-
-uint32_t o2n_s2audio_ring_room(const O2nS2Ring *r, uint32_t want)
-{
-    if (r->queued >= r->slots) {
-        return 0;
-    }
-    uint32_t n = O2N_S2AUDIO_SLOT_FRAMES - r->fill;
-    return want < n ? want : n;
-}
-
-bool o2n_s2audio_ring_commit(O2nS2Ring *r, uint32_t n, uint32_t *slot)
-{
-    r->fill += n;
-    if (r->fill < O2N_S2AUDIO_SLOT_FRAMES) {
-        return false;
-    }
-    *slot = r->head;
-    r->head = (r->head + 1) % r->slots;
-    r->queued++;
-    r->fill = 0;
-    return true;
-}
-
-void o2n_s2audio_ring_release(O2nS2Ring *r)
-{
-    if (r->queued) {
-        r->queued--;
-    }
-}
 
 bool o2n_s2audio_format_ok(uint32_t format, uint32_t channels, uint32_t rate)
 {
@@ -199,6 +152,20 @@ typedef struct {
     uint64_t slots_out;
     uint64_t slots_back;
     uint32_t append_failed;
+    uint64_t t0;
+    uint64_t back0;
+    O2nS2Clock clock;
+    O2nS2Onset onset;
+    uint32_t onsets;
+    uint64_t w_tick;
+    uint64_t w_frames;
+    uint64_t w_played;
+    uint64_t w_silent;
+    uint64_t w_waited;
+    uint64_t w_sent;
+    uint32_t w_empty;
+    uint32_t w_qmin;
+    uint32_t w_qmax;
 } Stream;
 
 static Stream g_st[O2N_S2AUDIO_STREAMS];
@@ -218,15 +185,96 @@ static Stream *find(const void *s)
     return &g_st[i];
 }
 
-static void reap(Stream *st)
+static uint64_t ticks_to_frames(uint64_t ticks)
+{
+    return ticks / (armGetSystemTickFreq() / O2N_S2AUDIO_RATE);
+}
+
+static uint64_t wall(const Stream *st, uint64_t now)
+{
+    return ticks_to_frames(now - st->t0);
+}
+
+static void reap(Stream *st, uint64_t now)
 {
     for (uint32_t k = 0; k < O2N_S2AUDIO_SLOTS_MAX; k++) {
         if (!SDK(ReleasedFn, SDK_RELEASED)(st->out)) {
-            return;
+            break;
         }
         o2n_s2audio_ring_release(&st->ring);
         st->slots_back++;
     }
+    if (st->state == O2N_S2AUDIO_STARTED) {
+        o2n_s2audio_clock_look(&st->clock, wall(st, now), st->ring.queued);
+    }
+}
+
+static uint64_t played(const Stream *st)
+{
+    return (st->slots_back - st->back0) * O2N_S2AUDIO_SLOT_FRAMES;
+}
+
+static void window_start(Stream *st, uint64_t now)
+{
+    st->w_tick = now;
+    st->w_frames = st->frames_in;
+    st->w_played = played(st);
+    st->w_silent = st->clock.silent;
+    st->w_waited = st->clock.waited;
+    st->w_sent = st->clock.sent;
+    st->w_empty = 0;
+    st->w_qmin = O2N_S2AUDIO_SLOTS_MAX;
+    st->w_qmax = 0;
+}
+
+static void note_write(Stream *st)
+{
+    uint32_t q = st->ring.queued;
+    if (!q && st->slots_out) {
+        st->w_empty++;
+    }
+    if (q < st->w_qmin) {
+        st->w_qmin = q;
+    }
+    if (q > st->w_qmax) {
+        st->w_qmax = q;
+    }
+}
+
+static uint32_t keep_time(Stream *st, uint32_t want)
+{
+    if (st->state != O2N_S2AUDIO_STARTED) {
+        return 0;
+    }
+    return o2n_s2audio_clock_drop(&st->clock, st->ring.queued, want);
+}
+
+static unsigned long frames_ms(uint64_t frames)
+{
+    return (unsigned long)(frames * 1000u / O2N_S2AUDIO_RATE);
+}
+
+static void report(Stream *st, uint64_t now)
+{
+    if (st->state != O2N_S2AUDIO_STARTED || armTicksToNs(now - st->w_tick) < REPORT_NS) {
+        return;
+    }
+    uint64_t span = ticks_to_frames(now - st->w_tick);
+    uint64_t wrote = (st->frames_in - st->w_frames) * 1000u / span;
+    uint64_t out = (played(st) - st->w_played) * 1000u / span;
+    uint64_t sent = st->clock.sent - st->w_sent;
+    uint64_t wait = sent ? (st->clock.waited - st->w_waited) * 10000u / O2N_S2AUDIO_RATE / sent : 0;
+    O2N_INFO("nn::audio output stream %u, last %lu ms: the game wrote %lu.%lu%% of the time, "
+             "AudioOut played %lu.%lu%%; %u writes found AudioOut empty, %u to %u slots queued, "
+             "a slot sent waited %lu.%lu ms to play on average; AudioOut ran dry %lu ms; %lu ms "
+             "behind the clock, %lu ms dropped and %lu ms let go in all (uptime %lu ms)",
+             (uint32_t)(st - g_st), frames_ms(span), (unsigned long)(wrote / 10u),
+             (unsigned long)(wrote % 10u), (unsigned long)(out / 10u), (unsigned long)(out % 10u),
+             st->w_empty, st->w_qmin, st->w_qmax, (unsigned long)(wait / 10u),
+             (unsigned long)(wait % 10u), frames_ms(st->clock.silent - st->w_silent),
+             frames_ms(st->clock.owed), frames_ms(st->clock.dropped), frames_ms(st->clock.moved),
+             (unsigned long)(armTicksToNs(now) / 1000000u));
+    window_start(st, now);
 }
 
 static uint32_t open_stream(void *s, void *event, const uint32_t *format, int frames,
@@ -346,6 +394,11 @@ uint32_t o2n_s2audio_start(void *s)
         return 0;
     }
     st->state = O2N_S2AUDIO_STARTED;
+    st->t0 = armGetSystemTick();
+    st->back0 = st->slots_back;
+    o2n_s2audio_clock_init(&st->clock);
+    st->onset.quiet = 0;
+    window_start(st, st->t0);
     ONCE("nn::audio::StartOutputStream: AudioOut started");
     return 0;
 }
@@ -364,7 +417,7 @@ uint32_t o2n_s2audio_purge(void *s)
 {
     Stream *st = find(s);
     if (st) {
-        reap(st);
+        reap(st, armGetSystemTick());
         st->ring.fill = 0;
     }
     return 0;
@@ -378,11 +431,29 @@ void o2n_s2audio_close(void *s)
     }
     SDK(OutFn, SDK_CLOSE)(st->out);
     O2N_INFO("nn::audio::CloseOutputStream: stream %u closed: %lu frames written, %lu slots "
-             "sent, %lu given back, %u not taken by AudioOut",
+             "sent, %lu given back, %u not taken by AudioOut; AudioOut ran dry %lu ms, %lu ms "
+             "dropped in %u catch-ups and %lu ms let go (%u pauses) to keep the sound on the clock",
              (uint32_t)(st - g_st), (unsigned long)st->frames_in, (unsigned long)st->slots_out,
-             (unsigned long)st->slots_back, st->append_failed);
+             (unsigned long)st->slots_back, st->append_failed, frames_ms(st->clock.silent),
+             frames_ms(st->clock.dropped), st->clock.drops, frames_ms(st->clock.moved),
+             st->clock.pauses);
     *(volatile uint64_t *)s = 0;
     st->owner = NULL;
+}
+
+static void heard(Stream *st, uint64_t now, uint32_t at)
+{
+    if (st->state != O2N_S2AUDIO_STARTED || st->onsets >= ONSETS_SHOWN) {
+        return;
+    }
+    st->onsets++;
+    uint64_t w = wall(st, now);
+    uint64_t start = st->clock.running && st->clock.end > w ? st->clock.end : w;
+    O2N_INFO("nn::audio output stream %u: sound after %lu ms of quiet, written at uptime %lu ms, "
+             "plays at about %lu ms",
+             (uint32_t)(st - g_st), frames_ms(st->onset.gap),
+             (unsigned long)(armTicksToNs(now) / 1000000u),
+             (unsigned long)(armTicksToNs(st->t0) / 1000000u) + frames_ms(start + at));
 }
 
 int o2n_s2audio_write(void *s, const void *data, int frames)
@@ -391,9 +462,13 @@ int o2n_s2audio_write(void *s, const void *data, int frames)
     if (!st || !data || frames <= 0) {
         return 0;
     }
-    reap(st);
+    uint64_t now = armGetSystemTick();
+    reap(st, now);
+    note_write(st);
+    uint32_t skip = keep_time(st, (uint32_t)frames);
+    st->frames_in += skip;
     uint32_t bytes = st->format == O2N_S2AUDIO_FMT_FLOAT ? 4u : 2u;
-    uint32_t done = 0, i = (uint32_t)(st - g_st);
+    uint32_t done = skip, i = (uint32_t)(st - g_st);
     while (done < (uint32_t)frames) {
         uint32_t n = o2n_s2audio_ring_room(&st->ring, (uint32_t)frames - done);
         if (!n) {
@@ -402,6 +477,10 @@ int o2n_s2audio_write(void *s, const void *data, int frames)
         int16_t *dst = g_pcm[i][st->ring.head] + st->ring.fill * 2;
         o2n_s2audio_to_s16(dst, (const uint8_t *)data + (size_t)done * st->channels * bytes, n,
                            st->channels, st->format, st->gain);
+        uint32_t hit = o2n_s2audio_onset(&st->onset, dst, n);
+        if (hit) {
+            heard(st, now, st->ring.fill + hit - 1);
+        }
         done += n;
         st->frames_in += n;
         uint32_t slot;
@@ -411,6 +490,10 @@ int o2n_s2audio_write(void *s, const void *data, int frames)
         SDK(InfoFn, SDK_INFO)(st->hdr[slot], g_pcm[i][slot], SLOT_BYTES, SLOT_BYTES);
         if (SDK(AppendFn, SDK_APPEND)(st->out, st->hdr[slot])) {
             st->slots_out++;
+            if (st->state == O2N_S2AUDIO_STARTED) {
+                o2n_s2audio_clock_sent(&st->clock, wall(st, now), st->ring.queued - 1,
+                                       O2N_S2AUDIO_SLOT_FRAMES);
+            }
             ONCE("nn::audio::WriteOutputStream: the first slot went to AudioOut");
         } else {
             o2n_s2audio_ring_release(&st->ring);
@@ -420,6 +503,7 @@ int o2n_s2audio_write(void *s, const void *data, int frames)
             }
         }
     }
+    report(st, now);
     return (int)done;
 }
 
@@ -429,7 +513,7 @@ int o2n_s2audio_free_frames(const void *s)
     if (!st) {
         return 0;
     }
-    reap(st);
+    reap(st, armGetSystemTick());
     return (int)o2n_s2audio_ring_free(&st->ring);
 }
 

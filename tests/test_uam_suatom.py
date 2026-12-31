@@ -9,6 +9,7 @@ from tests.paths import REPO
 
 UAM = REPO / "external/bin/o2n-uam"
 CHANGES = REPO / "tools/shaders/uam/changes.json"
+SUATOM_CHANGE = "fe581f699edf5ca4"
 
 SUATOM_FAMILY = {
     "suatom": "11101010x0",
@@ -148,9 +149,10 @@ class UamSurfaceAtomicTest(unittest.TestCase):
 
 
 class UamChangesTest(unittest.TestCase):
-    def test_last_change_reaches_image_atomics(self):
-        last = json.loads(CHANGES.read_text(encoding="utf-8"))["changes"][-1]
-        self.assertIn({"glsl": "imageAtomic"}, last.get("rule", []))
+    def test_suatom_change_reaches_image_atomics(self):
+        changes = json.loads(CHANGES.read_text(encoding="utf-8"))["changes"]
+        change = next(c for c in changes if c["id"] == SUATOM_CHANGE)
+        self.assertIn({"glsl": "imageAtomic"}, change.get("rule", []))
 
 
 if __name__ == "__main__":

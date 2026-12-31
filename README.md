@@ -55,7 +55,9 @@ em [ORIGIN.md](ORIGIN.md).
   detalhe, e faz o pós-processamento e a interface em 1280×720 em vez de
   1920×1080, com a cena no mesmo tamanho de antes. A opção "Occlusion queries" (ligada) evita que a partida congele
   logo depois da abertura, quando uma consulta de oclusão espera por um
-  trabalho que ainda não foi enviado.
+  trabalho que ainda não foi enviado. A opção "Movies" (ligada) deixa os
+  vídeos das cutscenes pularem quadros quando o jogo roda abaixo de 24 fps,
+  para a imagem não ficar para trás do som.
 
 ## Requisitos
 

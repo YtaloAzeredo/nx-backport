@@ -13,6 +13,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "o2n/core3.h"
 #include "o2n/patch.h"
 #include "o2n/peek.h"
 #include "o2n/pgate.h"
@@ -351,7 +352,14 @@ enum {
 };
 enum { O2N_TILED_CACHE_OFF = 0, O2N_TILED_CACHE_ON = 1, O2N_TILED_CACHE_ALTERNATE = 2 };
 enum { O2N_CLEAR_SKIP_ON = 0, O2N_CLEAR_SKIP_OFF = 1, O2N_CLEAR_SKIP_ALTERNATE = 2 };
-enum { O2N_TARGET_BARRIER_ON = 0, O2N_TARGET_BARRIER_OFF = 1, O2N_TARGET_BARRIER_ALTERNATE = 2 };
+enum {
+    O2N_TARGET_BARRIER_ON = 0,
+    O2N_TARGET_BARRIER_OFF = 1,
+    O2N_TARGET_BARRIER_ALTERNATE = 2,
+    O2N_TARGET_BARRIER_EVERY = 3
+};
+enum { O2N_UBO_GATHER_OFF = 0, O2N_UBO_GATHER_ON = 1, O2N_UBO_GATHER_ALTERNATE = 2 };
+enum { O2N_SYNC_PARK_OFF = 0, O2N_SYNC_PARK_ON = 1, O2N_SYNC_PARK_ALTERNATE = 2 };
 enum { O2N_SYNC_AHEAD_OFF = 0, O2N_SYNC_AHEAD_ON = 1, O2N_SYNC_AHEAD_ALTERNATE = 2 };
 enum { O2N_FRAME_AHEAD_OFF = 0, O2N_FRAME_AHEAD_ON = 1, O2N_FRAME_AHEAD_ALTERNATE = 2 };
 enum { O2N_RENDER_COND_ON = 0, O2N_RENDER_COND_OFF = 1, O2N_RENDER_COND_ALTERNATE = 2 };
@@ -753,6 +761,8 @@ typedef struct {
        refuses. */
     uint32_t fourth_core;
     uint32_t fourth_core_bad_line;
+    O2nCore3Names core3_threads;
+    uint32_t core3_threads_bad_line;
     /* gpu_readback = on | off (default off): with diagnostics, the pass
        readback and the periodic diagnostic frames. A bad value sets
        readback_bad_line; the boot refuses. */
@@ -818,6 +828,10 @@ typedef struct {
        target_barrier_bad_line; the boot refuses. */
     uint32_t target_barrier;
     uint32_t target_barrier_bad_line;
+    uint32_t ubo_gather;
+    uint32_t ubo_gather_bad_line;
+    uint32_t sync_park;
+    uint32_t sync_park_bad_line;
     /* gpu_l2_wait = off | barriers | lists: bit 1 SetReference before each
        L2 cache flush inside a list, as the Switch 1 driver sends it at a
        game barrier (deko3d sends the flush alone); bit 2 also at the end of

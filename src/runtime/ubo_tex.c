@@ -34,3 +34,13 @@ bool o2n_ubo_tex_handle(const uint32_t *words, uint32_t nwords, uint32_t kind, u
     *handle = t;
     return true;
 }
+
+uint32_t o2n_ubo_tex_words(uint32_t kind, uint32_t tex, uint32_t samp)
+{
+    uint32_t k = O2N_PACK_C2_KIND(kind);
+    uint32_t end = tex;
+    if ((k == O2N_PACK_C2_SAMPLER || k == O2N_PACK_C2_SAMP_ID) && samp > end) {
+        end = samp;
+    }
+    return end / 4u + 1u;
+}

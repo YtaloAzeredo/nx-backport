@@ -25,6 +25,7 @@
 #include "o2n/pgate.h"
 #include "o2n/spanset.h"
 #include "o2n/spin.h"
+#include "o2n/target_barrier.h"
 #include "o2n/texhalf.h"
 #include "o2n/upscale.h"
 
@@ -757,6 +758,7 @@ typedef struct {
        distances (byte 0x48). For the geometry shader fold (nvn_dk.c
        fold_*). */
     uint8_t sv_in, sv_out, clip_out;
+    uint16_t ubo0_words, ubo0_uses;
     /* A pass-through geometry shader's fold recipe (o2n/gsfold.h, the
        pack's shaders.gsfold), NULL none. */
     const O2nGsFold *fold;
@@ -957,6 +959,7 @@ typedef struct {
        for them and invalidates the texture cache (nvn_dk.c
        OP_RENDER_TARGETS: gpu_target_barrier). */
     uint8_t rt_written;
+    O2nTb tb;
     /* State a frame not shown set and the GPU has not got yet (nvn_dk.c
        held_send): empty outside such a submit. */
     O2nHeld held;

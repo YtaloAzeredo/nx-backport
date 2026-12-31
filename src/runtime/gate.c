@@ -140,6 +140,16 @@ static uint32_t g_threads_full; /* a game thread the list could not hold */
    the id cleared before the slot is free again. */
 static uint64_t g_thread_id[O2N_GATE_MAX_THREADS];
 static int32_t g_thread_prio[O2N_GATE_MAX_THREADS];
+enum { NAME_UNREAD = 0, NAME_NONE = 1, NAME_OTHER = 2, NAME_LISTED = 3 };
+static uint64_t g_thread_arg[O2N_GATE_MAX_THREADS];
+static uint8_t g_thread_named[O2N_GATE_MAX_THREADS];
+static char g_thread_name[O2N_GATE_MAX_THREADS][O2N_CORE3_NAME_LEN];
+static uint64_t g_name_off;
+static O2nCore3Names g_core3_names;
+static bool g_core3_on, g_core3_share;
+static uint32_t g_core3_listed;
+static uint64_t g_core3_since;
+static O2nCore3Guard g_core3_guard;
 
 void o2n_gate_note_thread(uint32_t handle)
 {
@@ -169,6 +179,8 @@ static void forget_thread(uint32_t handle)
         uint32_t h = handle;
         if (__atomic_load_n(&g_threads[i], __ATOMIC_ACQUIRE) == handle) {
             __atomic_store_n(&g_thread_id[i], 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_thread_arg[i], 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_thread_named[i], NAME_UNREAD, __ATOMIC_RELEASE);
         }
         __atomic_compare_exchange_n(&g_threads[i], &h, 0, false, __ATOMIC_ACQ_REL,
                                     __ATOMIC_RELAXED);
@@ -221,6 +233,16 @@ void o2n_gate_reset(void)
     o2n_memset(g_threads, 0, sizeof(g_threads));
     o2n_memset(g_thread_id, 0, sizeof(g_thread_id));
     o2n_memset(g_thread_prio, 0, sizeof(g_thread_prio));
+    o2n_memset(g_thread_arg, 0, sizeof(g_thread_arg));
+    o2n_memset(g_thread_named, 0, sizeof(g_thread_named));
+    o2n_memset(g_thread_name, 0, sizeof(g_thread_name));
+    o2n_memset(&g_core3_names, 0, sizeof(g_core3_names));
+    o2n_memset(&g_core3_guard, 0, sizeof(g_core3_guard));
+    g_name_off = 0;
+    g_core3_on = false;
+    g_core3_share = false;
+    g_core3_listed = 0;
+    g_core3_since = 0;
     __atomic_store_n(&g_stop_claimed, 0, __ATOMIC_RELEASE);
 }
 
@@ -744,6 +766,208 @@ static void copy_name(char *dst, size_t dstsz, uint64_t src, size_t max)
         dst[k++] = (c >= 0x20 && c < 0x7F) ? c : '?';
     }
     dst[k] = 0;
+}
+
+static uint32_t core3_look(uint32_t at)
+{
+    uint8_t st = __atomic_load_n(&g_thread_named[at], __ATOMIC_ACQUIRE);
+    uint64_t arg = __atomic_load_n(&g_thread_arg[at], __ATOMIC_RELAXED);
+    if (st >= NAME_OTHER || !g_name_off || !arg) {
+        return st;
+    }
+    char name[O2N_CORE3_NAME_LEN];
+    name[0] = 0;
+    uint64_t at_name = arg + g_name_off;
+    if (o2n_gate_readable(at_name, sizeof(uint64_t))) {
+        uint64_t p = *(volatile const uint64_t *)(uintptr_t)at_name;
+        if (p) {
+            copy_name(name, sizeof(name), p, sizeof(name) - 1);
+        }
+    }
+    if (!name[0]) {
+        __atomic_compare_exchange_n(&g_thread_named[at], &st, NAME_NONE, false,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+        return st == NAME_UNREAD ? NAME_NONE : st;
+    }
+    bool listed = g_core3_on && o2n_core3_match(&g_core3_names, name);
+    o2n_strlcpy(g_thread_name[at], name, sizeof(g_thread_name[at]));
+    uint8_t want = listed ? NAME_LISTED : NAME_OTHER;
+    if (!__atomic_compare_exchange_n(&g_thread_named[at], &st, want, false, __ATOMIC_ACQ_REL,
+                                     __ATOMIC_ACQUIRE)) {
+        return st;
+    }
+    if (listed) {
+        __atomic_fetch_add(&g_core3_listed, 1, __ATOMIC_RELEASE);
+    }
+    O2N_INFO("game thread %lu is \"%s\", priority %d%s",
+             (unsigned long)__atomic_load_n(&g_thread_id[at], __ATOMIC_ACQUIRE), name,
+             __atomic_load_n(&g_thread_prio[at], __ATOMIC_RELAXED),
+             listed ? ": core3_threads lets it run on the console's core 3 too" : "");
+    return want;
+}
+
+static uint32_t core3_place_of(uint32_t handle)
+{
+    u64 tid = 0;
+    if (!g_name_off || R_FAILED(svcGetThreadId(&tid, (Handle)handle))) {
+        return O2N_GATE_MAX_THREADS;
+    }
+    return thread_place(tid);
+}
+
+static uint64_t core3_mask(uint64_t mask)
+{
+    return __atomic_load_n(&g_core3_share, __ATOMIC_ACQUIRE) ? o2n_core3_mask(mask) : mask;
+}
+
+static void core3_start(uint32_t handle)
+{
+    uint32_t at = core3_place_of(handle);
+    if (at >= O2N_GATE_MAX_THREADS ||
+        __atomic_load_n(&g_thread_named[at], __ATOMIC_ACQUIRE) >= NAME_OTHER ||
+        core3_look(at) != NAME_LISTED) {
+        return;
+    }
+    s32 ideal = 0;
+    u64 mask = 0;
+    if (R_FAILED(svcGetThreadCoreMask(&ideal, &mask, (Handle)handle))) {
+        return;
+    }
+    uint64_t nm = core3_mask(mask);
+    if (nm != mask) {
+        Result rc = svcSetThreadCoreMask((Handle)handle, -3, nm);
+        O2N_INFO("game thread %lu: core mask 0x%lx -> 0x%lx at its start (core3_threads): 0x%x",
+                 (unsigned long)__atomic_load_n(&g_thread_id[at], __ATOMIC_ACQUIRE),
+                 (unsigned long)mask, (unsigned long)nm, rc);
+    }
+}
+
+static void core3_share(bool on)
+{
+    __atomic_store_n(&g_core3_share, on, __ATOMIC_RELEASE);
+    for (uint32_t i = 0; i < O2N_GATE_MAX_THREADS; i++) {
+        uint32_t h = __atomic_load_n(&g_threads[i], __ATOMIC_ACQUIRE);
+        if (!h || __atomic_load_n(&g_thread_named[i], __ATOMIC_ACQUIRE) != NAME_LISTED) {
+            continue;
+        }
+        s32 ideal = 0;
+        u64 mask = 0;
+        if (R_FAILED(svcGetThreadCoreMask(&ideal, &mask, (Handle)h))) {
+            continue;
+        }
+        uint64_t nm = on ? o2n_core3_mask(mask)
+                         : (ideal != 3 && (mask & ~8ULL) ? mask & ~8ULL : mask);
+        if (nm != mask) {
+            svcSetThreadCoreMask((Handle)h, -3, nm);
+        }
+    }
+}
+
+void o2n_gate_core3_setup(int32_t name_offset, const O2nCore3Names *listed)
+{
+    g_name_off = name_offset > 0 ? (uint64_t)name_offset : 0;
+    if (!listed || !listed->n || !g_name_off) {
+        return;
+    }
+    o2n_memcpy(&g_core3_names, listed, sizeof(g_core3_names));
+    g_core3_since = armGetSystemTick();
+    __atomic_store_n(&g_core3_share, true, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_core3_on, true, __ATOMIC_RELEASE);
+}
+
+void o2n_gate_core3_tick(void)
+{
+    if (!__atomic_load_n(&g_core3_on, __ATOMIC_ACQUIRE) ||
+        !__atomic_load_n(&g_core3_listed, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    s32 own_core = 0;
+    u64 own_mask = 0, idle = 0;
+    if (R_FAILED(svcGetThreadCoreMask(&own_core, &own_mask, CUR_THREAD_HANDLE))) {
+        return;
+    }
+    bool read = R_SUCCEEDED(svcSetThreadCoreMask(CUR_THREAD_HANDLE, 3, 8)) &&
+                R_SUCCEEDED(svcGetInfo(&idle, InfoType_IdleTickCount, INVALID_HANDLE, 3));
+    svcSetThreadCoreMask(CUR_THREAD_HANDLE, own_core, (u32)own_mask);
+    if (!read) {
+        return;
+    }
+    int a = o2n_core3_guard_step(&g_core3_guard, armTicksToNs(idle),
+                                 armTicksToNs(armGetSystemTick()));
+    if (a != O2N_CORE3_KEEP) {
+        core3_share(a == O2N_CORE3_GIVE);
+    }
+}
+
+void o2n_gate_core3_status(bool final)
+{
+    static uint64_t last_at, last_idle, last_span, last_taken, last_windows;
+    static uint64_t last_tid[O2N_GATE_MAX_THREADS], last_cpu[O2N_GATE_MAX_THREADS];
+    if (!__atomic_load_n(&g_core3_on, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    uint64_t now = armGetSystemTick();
+    char list[720];
+    size_t len = 0;
+    uint32_t shown = 0;
+    for (uint32_t i = 0; i < O2N_GATE_MAX_THREADS; i++) {
+        uint32_t h = __atomic_load_n(&g_threads[i], __ATOMIC_ACQUIRE);
+        uint64_t tid = __atomic_load_n(&g_thread_id[i], __ATOMIC_ACQUIRE);
+        if (!h || !tid || __atomic_load_n(&g_thread_named[i], __ATOMIC_ACQUIRE) != NAME_LISTED) {
+            continue;
+        }
+        u64 cpu = 0, mask = 0;
+        s32 ideal = 0;
+        if (R_FAILED(svcGetInfo(&cpu, InfoType_ThreadTickCount, (Handle)h, UINT64_MAX)) ||
+            R_FAILED(svcGetThreadCoreMask(&ideal, &mask, (Handle)h))) {
+            continue;
+        }
+        bool since_last = !final && last_tid[i] == tid && cpu >= last_cpu[i];
+        uint64_t ran = since_last ? cpu - last_cpu[i] : cpu;
+        last_tid[i] = tid;
+        last_cpu[i] = cpu;
+        if (len < sizeof(list)) {
+            int k = o2n_snprintf(list + len, sizeof(list) - len,
+                                 "%s%lu \"%s\" priority %d, cores 0x%lx: %lu ms",
+                                 shown ? "; " : "", (unsigned long)tid, g_thread_name[i],
+                                 __atomic_load_n(&g_thread_prio[i], __ATOMIC_RELAXED),
+                                 (unsigned long)mask,
+                                 (unsigned long)(armTicksToNs(ran) / 1000000ULL));
+            len += k > 0 ? (size_t)k : 0;
+        }
+        shown++;
+    }
+    const volatile O2nCore3Guard *g = &g_core3_guard;
+    uint64_t all_idle = g->idle_ns, all_span = g->span_ns, all_taken = g->taken,
+             all_windows = g->windows;
+    uint64_t idle = all_idle, span = all_span, taken = all_taken, windows = all_windows;
+    uint64_t from = final || !last_at ? g_core3_since : last_at;
+    if (!final) {
+        idle -= last_idle;
+        span -= last_span;
+        taken -= last_taken;
+        windows -= last_windows;
+        last_idle = all_idle;
+        last_span = all_span;
+        last_taken = all_taken;
+        last_windows = all_windows;
+        last_at = now;
+    }
+    if (!shown) {
+        if (final) {
+            O2N_INFO("core3_threads: no game thread had a name it lists");
+        }
+        return;
+    }
+    uint64_t pm = span ? idle * 1000ULL / span : 0;
+    O2N_INFO_LONG("core3_threads, %s %lu ms: CPU time of the game threads it lets use core 3: "
+                  "%s; core 3 idle %lu.%lu%% of the time, taken back from them %lu times in "
+                  "%lu looks of %lu ms (less than %u%% idle)",
+                  final ? "since the start," : "last",
+                  (unsigned long)(armTicksToNs(now - from) / 1000000ULL), list,
+                  (unsigned long)(pm / 10), (unsigned long)(pm % 10), (unsigned long)taken,
+                  (unsigned long)windows, (unsigned long)(O2N_CORE3_WINDOW_NS / 1000000ULL),
+                  O2N_CORE3_IDLE_MIN_PCT);
 }
 
 static void trace(uint32_t n, const uint64_t *in, const uint64_t *out, uint64_t site,
@@ -2022,6 +2246,10 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in)
         if (r[0] == 0) {
             svcGetThreadId(&tid, (Handle)r[1]);
             o2n_gate_note_thread((uint32_t)r[1]);
+            uint32_t at = thread_place(tid);
+            if (at < O2N_GATE_MAX_THREADS) {
+                __atomic_store_n(&g_thread_arg[at], in[2], __ATOMIC_RELEASE);
+            }
             if (core >= 3) {
                 vcore_set((uint32_t)r[1], 1ULL << core);
             }
@@ -2044,6 +2272,10 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in)
                  (unsigned long)tid);
         break;
     }
+    case 0x09:
+        core3_start((uint32_t)r[0]);
+        o2n_svc_invoke(r, 0x09);
+        break;
     case 0x0B: /* SleepThread */
         /* 0, -1 and -2 are yields, which hand the core only to threads of
            the same priority. The game spins on locks with yields (its
@@ -2103,6 +2335,14 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in)
             r[2] = nm;
         }
         {
+            uint32_t at = core3_place_of((uint32_t)in[0]);
+            if (at < O2N_GATE_MAX_THREADS && core3_look(at) == NAME_LISTED &&
+                core3_mask(r[2]) != r[2]) {
+                r[2] = core3_mask(r[2]);
+                note = "(core 3 too)";
+            }
+        }
+        {
             int32_t sent_core = (int32_t)r[1];
             uint64_t sent_mask = r[2];
             o2n_svc_invoke(r, 0x0F);
@@ -2127,6 +2367,8 @@ static void dispatch(O2nGateFrame *f, uint64_t game_fp, const uint64_t *in)
         int32_t v = vcore_get();
         if (v >= 0) {
             r[0] = (uint32_t)v;
+        } else if ((uint32_t)r[0] >= 3) {
+            r[0] = (uint32_t)r[0] % 3;
         }
         break;
     }

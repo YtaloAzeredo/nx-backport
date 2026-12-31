@@ -200,7 +200,7 @@ static class Program
     {
         if (args.Length == 1 && args[0] == "selftest")
         {
-            return HalfLaneTest.Run() | PredLutTest.Run() | TextureQuerySizeTest.Run();
+            return HalfLaneTest.Run() | PredLutTest.Run() | TextureQuerySizeTest.Run() | ShiftRangeTest.Run();
         }
 
         bool glsl = args[0] == "glsl";

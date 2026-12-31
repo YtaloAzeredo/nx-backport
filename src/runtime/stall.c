@@ -1893,6 +1893,7 @@ static void relief_main(void *arg)
     bool have = false;
     while (__atomic_load_n(&g_o2n_stop.reason, __ATOMIC_ACQUIRE) == O2N_STOP_NONE) {
         svcSleepThread((s64)RELIEF_EVERY_NS);
+        o2n_gate_core3_tick();
         if (!__atomic_load_n(&g_armed, __ATOMIC_ACQUIRE)) {
             continue;
         }

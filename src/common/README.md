@@ -19,6 +19,8 @@ Everything here builds on the PC too.
 | `commit.c` | Lazy memory bookkeeping: mapped chunks, holes, zero scans |
 | `slab.c` | Small allocator over one fixed arena (deko3d's allocations) |
 | `nvn_cmd.c` | NVN command buffer records: write on game threads, walk at submit |
+| `target_barrier.c` | Where the replay sends the barrier after draws into render targets the game binds away from (`gpu_target_barrier`) |
+| `replay_pace.c` | When a game submit's replay hands an early list to the GPU, when a sync wait in its turn waits without holding the graphics service thread (`gpu_sync_park`), and the bind cache's control frames (`gpu_bind_cache`) |
 | `nvn_fmt.c` | NVN formats as deko3d image and vertex formats |
 | `nvn_vmap.c` | NVN virtual pool rules: request checks, mapped runs, storage classes |
 | `fpsblock.c` | The NX-FPS block for frame rate overlays: find it, update it per present |

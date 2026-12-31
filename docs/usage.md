@@ -276,7 +276,7 @@ The settings are saved per game in
 | `dynamic` | `off`, `on` | lower the resolution when the game cannot hold the limit |
 | `dynamic_floor` | a size below `render` | how far dynamic resolution may go |
 | `texture_size` | `full`, `2048`, `1024`, `512`, `256`, `128` | the largest texture size; smaller saves memory |
-| `fourth_core` | `off`, `service`, `on` | use the console's fourth core: `service` for Ounce2NX's graphics thread, `on` also for game threads that ask for it |
+| `fourth_core` | `off`, `service`, `on` | use the console's fourth core: `service` for Ounce2NX's graphics thread, `on` also for game threads that ask for it; with either, also for the game threads the profile names in `core3_threads` (docs/profile.md) |
 | `ram_compression` | `off`, `on` | when memory runs short, pack away memory the game is not using |
 | `console_mode` | `handheld`, `docked`, `auto` | the mode the game is told (default `handheld`) |
 | `performance_profile` | `0x92220007`, `0x92220008`, `0x00020004`, `0x00010000` | the clocks in handheld mode (default `0x92220007`) |

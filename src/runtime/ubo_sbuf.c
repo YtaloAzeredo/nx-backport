@@ -25,3 +25,8 @@ bool o2n_ubo_sbuf_shader_pool(uint64_t addr, uint32_t pools, uint32_t *slot, uin
     *off = addr & 0xFFFFFFFFull;
     return true;
 }
+
+uint32_t o2n_ubo_sbuf_words(uint32_t idx)
+{
+    return idx * 2u + 3u;
+}

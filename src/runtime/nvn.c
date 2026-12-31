@@ -27,6 +27,7 @@
 #include "o2n/codec.h"
 #include "o2n/commit.h"
 #include "o2n/config.h"
+#include "o2n/fencewait.h"
 #include "o2n/freekeep.h"
 #include "o2n/gfx.h"
 #include "o2n/giveback.h"
@@ -433,12 +434,260 @@ void o2n_nvn_set_present_wait(bool game)
     g_nvn_present_game = game;
 }
 
-static uint32_t rpc(NvnCall *c)
+#define NP_MASK 15u
+#define NP_SCALE 16u
+#define NP_WINDOW 600u
+#define NP_OPS 32u
+#define NP_POSTS 5u
+#define NP_TEXREC 1024u
+_Static_assert(NC_TEX_HALF < NP_OPS, "service call ops");
+_Static_assert(sizeof(NvnTex) % 8 == 0, "NvnTex in words");
+
+enum {
+    NP_BIND,
+    NP_DRAW,
+    NP_STATE,
+    NP_PUSH,
+    NP_RECORD,
+    NP_SUBMIT,
+    NP_SYNC,
+    NP_WAIT,
+    NP_TEX_INIT,
+    NP_TEX_FINI,
+    NP_REGISTER,
+    NP_BUFFER,
+    NP_KINDS,
+};
+
+static const char *const k_np_names[NP_KINDS] = {
+    "binds",          "draws",          "state and copies", "push constants",
+    "recordings",     "submits",        "fences and syncs", "sync waits and finishes",
+    "texture inits",  "texture finals", "registers",        "buffers and pools",
+};
+
+static const char *const k_np_ops[NP_OPS] = {
+    [NC_DEVICE] = "device",
+    [NC_POOL_BLOCK] = "pool block",
+    [NC_QUEUE_INIT] = "queue init",
+    [NC_QUEUE_FINI] = "queue final",
+    [NC_SUBMIT] = "submit",
+    [NC_QUEUE_FENCE] = "queue fence",
+    [NC_QUEUE_WAIT] = "queue wait",
+    [NC_QUEUE_FINISH] = "queue finish",
+    [NC_SYNC_POLL] = "sync poll",
+    [NC_TEX_INIT] = "texture init",
+    [NC_TEX_FINI] = "texture final",
+    [NC_SAMPLER_DESC] = "sampler",
+    [NC_WIN_INIT] = "window init",
+    [NC_WIN_FINI] = "window final",
+    [NC_PRESENT] = "present",
+    [NC_PROG_FREE] = "program free",
+    [NC_PROG_BLOCK] = "program block",
+    [NC_TEXELS] = "texels",
+    [NC_RANGE] = "pool range",
+    [NC_SYNC_SIGNAL] = "sync signal",
+    [NC_SHADER_SEEN] = "shader seen",
+    [NC_SHADER_POOL] = "shader pool",
+    [NC_VMAP] = "map virtual",
+    [NC_SYNC_FINI] = "sync final",
+    [NC_TEX_HALF] = "texture half",
+};
+
+static const char *const k_np_posts[NP_POSTS] = {"submits", "fences", "queue waits", "presents",
+                                                 "finalizes"};
+
+typedef struct {
+    uint64_t n, ticks;
+} NpSum;
+
+typedef struct {
+    NpSum kind[NP_KINDS];
+    NpSum rpc[NP_OPS];
+    NpSum post[NP_POSTS];
+    NpSum own;
+    uint64_t own_looks, tex_seen, tex_again;
+} NpStats;
+
+static NpStats g_np, g_np_last;
+static uint64_t g_np_texrec[NP_TEXREC];
+
+static void np_add(NpSum *s, uint64_t dt)
+{
+    __atomic_fetch_add(&s->n, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&s->ticks, dt, __ATOMIC_RELAXED);
+}
+
+typedef struct {
+    uint64_t t0;
+    uint32_t k;
+} NpTimer;
+
+static inline NpTimer np_begin(uint32_t k)
+{
+    uint64_t t = armGetSystemTick();
+    return (NpTimer){(t & NP_MASK) == 0 ? t : 0, k};
+}
+
+static inline void np_end(NpTimer *p)
+{
+    if (p->t0) {
+        np_add(&g_np.kind[p->k], armGetSystemTick() - p->t0);
+    }
+}
+
+#define NP(k) NpTimer np_timer_ __attribute__((cleanup(np_end), unused)) = np_begin(k)
+
+static uint64_t np_tex_key(const NvnTex *t)
+{
+    NvnTex k;
+    o2n_memcpy(&k, t, sizeof(k));
+    k.magic = 0;
+    k.slot = 0;
+    k.storage_size = 0;
+    k.gpu = 0;
+    k.full_w = k.full_h = 0;
+    uint64_t w[sizeof(NvnTex) / 8];
+    o2n_memcpy(w, &k, sizeof(w));
+    uint64_t h = 0x9e3779b97f4a7c15ull;
+    for (uint32_t i = 0; i < sizeof(w) / 8; i++) {
+        h ^= w[i];
+        h *= 0xff51afd7ed558ccdull;
+        h ^= h >> 32;
+    }
+    return h | 1u;
+}
+
+static void np_tex_init(const NvnTex *t)
+{
+    uint64_t key = np_tex_key(t);
+    uint64_t *e = &g_np_texrec[key % NP_TEXREC];
+    __atomic_fetch_add(&g_np.tex_seen, 1, __ATOMIC_RELAXED);
+    if (__atomic_load_n(e, __ATOMIC_RELAXED) == key) {
+        __atomic_store_n(e, 0, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_np.tex_again, 1, __ATOMIC_RELAXED);
+    }
+}
+
+static void np_tex_fini(const NvnTex *t)
+{
+    uint64_t key = np_tex_key(t);
+    __atomic_store_n(&g_np_texrec[key % NP_TEXREC], key, __ATOMIC_RELAXED);
+}
+
+static uint64_t np_load(const uint64_t *v)
+{
+    return __atomic_load_n(v, __ATOMIC_RELAXED);
+}
+
+static void np_take(NpSum *d, const NpSum *now, NpSum *last)
+{
+    NpSum s = {np_load(&now->n), np_load(&now->ticks)};
+    d->n = s.n - last->n;
+    d->ticks = s.ticks - last->ticks;
+    *last = s;
+}
+
+static uint64_t np_ms10(uint64_t ticks, uint64_t scale, uint64_t frames)
+{
+    return armTicksToNs(ticks) * scale / frames / 100000ull;
+}
+
+static uint64_t np_n10(uint64_t n, uint64_t scale, uint64_t frames)
+{
+    return n * scale * 10ull / frames;
+}
+
+static size_t np_item(char *b, size_t at, size_t cap, const char *name, const NpSum *s,
+                      uint64_t scale, uint64_t frames)
+{
+    uint64_t ms = np_ms10(s->ticks, scale, frames), n = np_n10(s->n, scale, frames);
+    int k = o2n_snprintf(b + at, cap - at, "%s%s %lu.%lu (%lu.%lu)", at ? ", " : "", name,
+                         (unsigned long)(ms / 10), (unsigned long)(ms % 10),
+                         (unsigned long)(n / 10), (unsigned long)(n % 10));
+    if (k < 0 || (size_t)k >= cap - at) {
+        return cap - 1;
+    }
+    return at + (size_t)k;
+}
+
+static void np_report(uint32_t fn)
+{
+    static uint32_t busy;
+    if (__atomic_exchange_n(&busy, 1u, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    const uint64_t frames = NP_WINDOW;
+    NpSum kind[NP_KINDS], rpcs[NP_OPS], posts[NP_POSTS], own;
+    for (uint32_t i = 0; i < NP_KINDS; i++) {
+        np_take(&kind[i], &g_np.kind[i], &g_np_last.kind[i]);
+    }
+    for (uint32_t i = 0; i < NP_OPS; i++) {
+        np_take(&rpcs[i], &g_np.rpc[i], &g_np_last.rpc[i]);
+    }
+    for (uint32_t i = 0; i < NP_POSTS; i++) {
+        np_take(&posts[i], &g_np.post[i], &g_np_last.post[i]);
+    }
+    np_take(&own, &g_np.own, &g_np_last.own);
+    uint64_t looks = np_load(&g_np.own_looks), seen = np_load(&g_np.tex_seen),
+             again = np_load(&g_np.tex_again);
+    uint64_t d_looks = looks - g_np_last.own_looks, d_seen = seen - g_np_last.tex_seen,
+             d_again = again - g_np_last.tex_again;
+    g_np_last.own_looks = looks;
+    g_np_last.tex_seen = seen;
+    g_np_last.tex_again = again;
+    O2N_INFO("NVN CPU: presents %u-%u: game threads in NVN calls, ms a frame (calls a frame), "
+             "1 call in %u timed:",
+             fn - NP_WINDOW + 1u, fn, NP_SCALE);
+    char b[224];
+    for (uint32_t i = 0; i < NP_KINDS; i += 4) {
+        size_t at = 0;
+        for (uint32_t j = i; j < i + 4 && j < NP_KINDS; j++) {
+            at = np_item(b, at, sizeof(b), k_np_names[j], &kind[j], NP_SCALE, frames);
+        }
+        O2N_INFO("NVN CPU:   %s", b);
+    }
+    uint32_t order[NP_OPS], n = 0;
+    for (uint32_t i = 0; i < NP_OPS; i++) {
+        if (rpcs[i].n) {
+            uint32_t j = n++;
+            while (j && rpcs[order[j - 1]].ticks < rpcs[i].ticks) {
+                order[j] = order[j - 1];
+                j--;
+            }
+            order[j] = i;
+        }
+    }
+    size_t at = 0;
+    b[0] = 0;
+    for (uint32_t i = 0; i < n && i < 5; i++) {
+        const char *name = k_np_ops[order[i]] ? k_np_ops[order[i]] : "other";
+        at = np_item(b, at, sizeof(b) - 48, name, &rpcs[order[i]], 1, frames);
+    }
+    O2N_INFO("NVN CPU:   service calls, most time first: %s", n ? b : "none");
+    at = 0;
+    for (uint32_t i = 0; i < NP_POSTS; i++) {
+        at = np_item(b, at, sizeof(b), k_np_posts[i], &posts[i], 1, frames);
+    }
+    O2N_INFO("NVN CPU:   queued calls: %s", b);
+    uint64_t ow = np_n10(own.n, 1, frames), om = np_ms10(own.ticks, 1, frames),
+             ol = np_n10(d_looks, 1, frames), ts = np_n10(d_seen, 1, frames),
+             ta = np_n10(d_again, 1, frames);
+    O2N_INFO("NVN CPU:   GPU fence waits on the waiting thread %lu.%lu a frame, %lu.%lu ms, %lu.%lu "
+             "looks; texture inits %lu.%lu a frame, %lu.%lu of them as one finalized before",
+             (unsigned long)(ow / 10), (unsigned long)(ow % 10), (unsigned long)(om / 10),
+             (unsigned long)(om % 10), (unsigned long)(ol / 10), (unsigned long)(ol % 10),
+             (unsigned long)(ts / 10), (unsigned long)(ts % 10), (unsigned long)(ta / 10),
+             (unsigned long)(ta % 10));
+    __atomic_store_n(&busy, 0u, __ATOMIC_RELEASE);
+}
+
+static uint32_t rpc_fn(O2nGfxFn fn, void *ctx, NvnCall *c)
 {
     uint64_t t0 = armGetSystemTick();
     uint32_t op = c->op;
-    uint32_t rc = o2n_gfx_run(o2n_nvn_service, c, NVN_RPC_MS);
+    uint32_t rc = o2n_gfx_run(fn, ctx, NVN_RPC_MS);
     uint64_t dt = armGetSystemTick() - t0;
+    np_add(&g_np.rpc[op < NP_OPS ? op : 0], dt);
     bool gpu = op == NC_SYNC_POLL || op == NC_QUEUE_FINISH || op == NC_PRESENT;
     __atomic_fetch_add(&g_nvn_wait_ticks[gpu ? 0 : 1], dt, __ATOMIC_RELAXED);
     uint64_t m = __atomic_load_n(&g_nvn_wait_max, __ATOMIC_RELAXED);
@@ -459,6 +708,11 @@ static uint32_t rpc(NvnCall *c)
                  (unsigned long)tid, op, (unsigned long)(armTicksToNs(dt) / 1000000ull));
     }
     return c->result;
+}
+
+static uint32_t rpc(NvnCall *c)
+{
+    return rpc_fn(o2n_nvn_service, c, c);
 }
 
 /* --- queued queue work (nvn_priv.h NvnPost) ------------------------------------------- */
@@ -509,7 +763,7 @@ static uint32_t post_run(uint32_t *pos, uint32_t len)
    broken or too long, or more than NVN_POST_HANDLES handles, makes the
    submit synchronous, so its memory holds while the replay reads it.
    kind: 0 submit, 1 fence, 2 queue wait, 3 present, 4 texture or sync finalize. */
-static bool post(const NvnCall *c, const uint64_t *h, uint32_t n, uint32_t kind)
+static bool post_now(const NvnCall *c, const uint64_t *h, uint32_t n, uint32_t kind)
 {
     NvnPost *p = &g_nvn_post;
     uint32_t len[NVN_POST_HANDLES]; /* a list's pieces and its end entry */
@@ -614,6 +868,14 @@ static bool post(const NvnCall *c, const uint64_t *h, uint32_t n, uint32_t kind)
     post_unlock(&p->lock);
     o2n_gfx_kick();
     return true;
+}
+
+static bool post(const NvnCall *c, const uint64_t *h, uint32_t n, uint32_t kind)
+{
+    uint64_t t0 = armGetSystemTick();
+    bool ok = post_now(c, h, n, kind);
+    np_add(&g_np.post[kind < NP_POSTS ? kind : NP_POSTS - 1u], armGetSystemTick() - t0);
+    return ok;
 }
 
 /* Before a present is queued: waits while NVN_POST_PRESENTS_AHEAD presents
@@ -3324,12 +3586,14 @@ static void nvnDeviceSetDepthMode(NvnDev *d, int m)
 
 static uint64_t nvnDeviceGetTextureHandle(const NvnDev *d, int tex, int samp)
 {
+    NP(NP_REGISTER);
     (void)d;
     return (uint64_t)(uint32_t)tex | (uint64_t)(uint32_t)samp << 20;
 }
 
 static uint64_t nvnDeviceGetImageHandle(const NvnDev *d, int id)
 {
+    NP(NP_REGISTER);
     (void)d;
     return (uint64_t)(uint32_t)id;
 }
@@ -3461,6 +3725,7 @@ static void ft_gate(bool show, bool steps);
 
 static void nvnQueueSubmitCommands(NvnQueue *q, int n, const uint64_t *h)
 {
+    NP(NP_SUBMIT);
     FIRST("nvnQueueSubmitCommands");
     if (!queue_ok(q) || n <= 0 || !h) {
         return;
@@ -3494,11 +3759,13 @@ static void nvnQueueSubmitCommands(NvnQueue *q, int n, const uint64_t *h)
 
 static void nvnQueueFlush(NvnQueue *q)
 {
+    NP(NP_SUBMIT);
     (void)q; /* every submit is flushed */
 }
 
 static void nvnQueueFinish(NvnQueue *q)
 {
+    NP(NP_WAIT);
     FIRST("nvnQueueFinish");
     if (!queue_ok(q)) {
         return;
@@ -3535,6 +3802,7 @@ static void sync_fenced(uint32_t slot)
 
 static void nvnQueueFenceSync(NvnQueue *q, NvnSync *s, int cond, int flags)
 {
+    NP(NP_SYNC);
     (void)cond;
     (void)flags;
     if (!queue_ok(q) || !sync_slot(s)) {
@@ -3572,6 +3840,7 @@ static void nvnQueueFenceSync(NvnQueue *q, NvnSync *s, int cond, int flags)
 
 static bool nvnQueueWaitSync(NvnQueue *q, const NvnSync *s)
 {
+    NP(NP_SYNC);
     if (!queue_ok(q) || !sync_slot(s)) {
         return false;
     }
@@ -3587,6 +3856,7 @@ static bool nvnQueueWaitSync(NvnQueue *q, const NvnSync *s)
 
 static bool nvnSyncInitialize(NvnSync *s, void *d)
 {
+    NP(NP_SYNC);
     (void)d;
     FIRST("nvnSyncInitialize");
     uint32_t slot = take_slot(&g_nvn.syncs[0].used, sizeof(NvnSyncHost), NVN_MAX_SYNCS);
@@ -3609,6 +3879,7 @@ static bool nvnSyncInitialize(NvnSync *s, void *d)
 
 static void nvnSyncFinalize(NvnSync *s)
 {
+    NP(NP_SYNC);
     uint32_t slot = sync_slot(s);
     if (slot) {
         /* The slot may go to another sync. */
@@ -3743,6 +4014,19 @@ static bool sync_prev_sem(NvnSyncHost *h, volatile uint32_t **sem, uint32_t *val
    reads them, as for NC_SYNC_POLL (o2n_nvn_ts_serve). *waited: the thread
    waited. -1: a sync this does not cover (a fence in a command buffer,
    none yet, a window texture's): the service call applies. */
+static void ts_settle(void)
+{
+    uint32_t want = __atomic_add_fetch(&g_nvn_ts_want, 1u, __ATOMIC_ACQ_REL);
+    o2n_gfx_kick();
+    for (;;) {
+        uint32_t d = __atomic_load_n(&g_nvn_ts_done, __ATOMIC_ACQUIRE);
+        if ((int32_t)(d - want) >= 0 || o2n_gfx_stuck()) {
+            break;
+        }
+        svcWaitForAddress(&g_nvn_ts_done, ArbitrationType_WaitIfEqual, (s32)d, 100000000ll);
+    }
+}
+
 static int sync_wait_here(NvnSyncHost *h, uint64_t timeout, bool *waited)
 {
     uint64_t t0 = armGetSystemTick();
@@ -3842,17 +4126,80 @@ static int sync_wait_here(NvnSyncHost *h, uint64_t timeout, bool *waited)
     }
     if ((r == NVN_SYNC_ALREADY_SIGNALED || r == NVN_SYNC_CONDITION_SATISFIED) &&
         o2n_nvn_ts_mode() == O2N_TS_NS) {
-        uint32_t want = __atomic_add_fetch(&g_nvn_ts_want, 1u, __ATOMIC_ACQ_REL);
-        o2n_gfx_kick();
-        for (;;) {
-            uint32_t d = __atomic_load_n(&g_nvn_ts_done, __ATOMIC_ACQUIRE);
-            if ((int32_t)(d - want) >= 0 || o2n_gfx_stuck()) {
-                break;
-            }
-            svcWaitForAddress(&g_nvn_ts_done, ArbitrationType_WaitIfEqual, (s32)d, 100000000ll);
-        }
+        ts_settle();
     }
     return r;
+}
+
+typedef struct {
+    NvnCall c;
+    volatile uint32_t *sem;
+    uint32_t val;
+} NvnPollPair;
+
+static uint32_t sync_poll_pair(void *arg)
+{
+    NvnPollPair *p = arg;
+    p->sem = NULL;
+    (void)o2n_nvn_service(&p->c);
+    uint32_t slot = (uint32_t)p->c.a[0];
+    if (p->c.result == NVN_SYNC_TIMEOUT_EXPIRED && slot && slot <= NVN_MAX_SYNCS &&
+        !o2n_dk_fence_semaphore(&g_nvn.syncs[slot - 1].fence, &p->sem, &p->val)) {
+        p->sem = NULL;
+    }
+    return 0;
+}
+
+typedef struct {
+    int32_t boosted;
+    bool tried;
+} NvnOwnWait;
+
+static uint64_t own_now(void *ctx)
+{
+    (void)ctx;
+    return armTicksToNs(armGetSystemTick());
+}
+
+static void own_pause(void *ctx)
+{
+    (void)ctx;
+    __asm__ volatile("yield");
+}
+
+static void own_sleep(void *ctx, uint64_t ns)
+{
+    NvnOwnWait *w = ctx;
+    if (!w->tried) {
+        w->tried = true;
+        w->boosted = o2n_gfx_boost();
+    }
+    svcSleepThread((s64)ns);
+}
+
+static bool own_stuck(void *ctx)
+{
+    (void)ctx;
+    return o2n_gfx_stuck();
+}
+
+static int sync_wait_own(volatile uint32_t *sem, uint32_t val, uint64_t timeout)
+{
+    uint64_t t0 = armGetSystemTick();
+    NvnOwnWait w = {-1, false};
+    const O2nFenceWaitOps ops = {own_now, own_pause, own_sleep, own_stuck, &w};
+    O2nFenceWaitStat st = {0, 0};
+    uint32_t r = o2n_fence_wait(sem, val, timeout, SYNC_SPIN_NS, SYNC_LOOK_NS, &ops, &st);
+    o2n_gfx_unboost(w.boosted);
+    uint64_t dt = armGetSystemTick() - t0;
+    __atomic_fetch_add(&g_nvn_wait_ticks[0], dt, __ATOMIC_RELAXED);
+    np_add(&g_np.own, dt);
+    __atomic_fetch_add(&g_np.own_looks, st.looks, __ATOMIC_RELAXED);
+    if (r == O2N_FW_PASSED) {
+        ts_settle();
+        return NVN_SYNC_CONDITION_SATISFIED;
+    }
+    return r == O2N_FW_TIMEOUT ? NVN_SYNC_TIMEOUT_EXPIRED : NVN_SYNC_FAILED;
 }
 
 static int sync_wait(const NvnSync *s, uint64_t timeout)
@@ -3899,7 +4246,18 @@ static int sync_wait(const NvnSync *s, uint64_t timeout)
         }
         uint64_t slice = timeout - spent < NVN_WAIT_SLICE_NS ? timeout - spent : NVN_WAIT_SLICE_NS;
         NvnCall c = {.op = NC_SYNC_POLL, .a = {slot, first ? 0 : slice, ahead}};
-        uint32_t r = rpc(&c);
+        uint32_t r;
+        if (first && timeout && !ahead &&
+            __atomic_load_n(&g_nvn.syncs[slot - 1].cmd_fenced, __ATOMIC_ACQUIRE)) {
+            NvnPollPair pp = {.c = c};
+            r = rpc_fn(sync_poll_pair, &pp, &pp.c);
+            if (r == NVN_SYNC_TIMEOUT_EXPIRED && pp.sem) {
+                uint64_t w = armTicksToNs(armGetSystemTick() - t0);
+                return sync_wait_own(pp.sem, pp.val, w < timeout ? timeout - w : 0);
+            }
+        } else {
+            r = rpc(&c);
+        }
         if (r == NVN_SYNC_ALREADY_SIGNALED) {
             return first && !waited ? NVN_SYNC_ALREADY_SIGNALED : NVN_SYNC_CONDITION_SATISFIED;
         }
@@ -3915,6 +4273,7 @@ static int sync_wait(const NvnSync *s, uint64_t timeout)
 
 static int nvnSyncWait(const NvnSync *s, uint64_t timeout)
 {
+    NP(NP_WAIT);
     uint32_t slot = sync_slot(s);
     if (slot) {
         const NvnSyncHost *h = &g_nvn.syncs[slot - 1];
@@ -4108,6 +4467,7 @@ static void *nvnMemoryPoolMap(const NvnPool *p)
 
 static void nvnMemoryPoolFlushMappedRange(const NvnPool *p, int64_t off, size_t n)
 {
+    NP(NP_BUFFER);
     pkg_flush(p, off, n);
     raw_flush(p, off, n);
     cache_flush(p, off, n);
@@ -4115,6 +4475,7 @@ static void nvnMemoryPoolFlushMappedRange(const NvnPool *p, int64_t off, size_t 
 
 static void nvnMemoryPoolInvalidateMappedRange(const NvnPool *p, int64_t off, size_t n)
 {
+    NP(NP_BUFFER);
     cache_flush(p, off, n);
 }
 
@@ -4174,6 +4535,7 @@ static void nvnBufferBuilderSetStorage(NvnBufBuilder *b, const NvnPool *p, int64
 
 static bool nvnBufferInitialize(NvnBuf *buf, const NvnBufBuilder *b)
 {
+    NP(NP_BUFFER);
     FIRST("nvnBufferInitialize");
     o2n_memset(buf, 0, sizeof(*buf));
     buf->magic = NVN_BUF_MAGIC;
@@ -4195,6 +4557,7 @@ static bool nvnBufferInitialize(NvnBuf *buf, const NvnBufBuilder *b)
 
 static void nvnBufferFinalize(NvnBuf *buf)
 {
+    NP(NP_BUFFER);
     if (buf->magic == NVN_BUF_MAGIC) {
         NvnCensus *k = nvn_census(buf->pool);
         __atomic_fetch_add(&k->buf_freed, 1, __ATOMIC_RELAXED);
@@ -4228,6 +4591,7 @@ static uint64_t buf_without_pool(const NvnBuf *buf, uint64_t ra)
 
 static uint64_t nvnBufferGetAddress(const NvnBuf *buf)
 {
+    NP(NP_BUFFER);
     if (!pool_host(buf->pool)) {
         return buf_without_pool(buf, (uint64_t)(uintptr_t)__builtin_return_address(0));
     }
@@ -4259,12 +4623,14 @@ static void *nvnBufferMap(const NvnBuf *buf)
 
 static void nvnBufferFlushMappedRange(const NvnBuf *buf, int64_t off, size_t n)
 {
+    NP(NP_BUFFER);
     ft_count(FT_FLUSH);
     cache_flush(buf->pool, buf->off + off, n);
 }
 
 static void nvnBufferInvalidateMappedRange(const NvnBuf *buf, int64_t off, size_t n)
 {
+    NP(NP_BUFFER);
     cache_flush(buf->pool, buf->off + off, n);
 }
 
@@ -4713,6 +5079,7 @@ static void game_callers(const void *fp, uint64_t *out, uint32_t n)
 
 static bool nvnTextureInitialize(NvnTex *t, const NvnTexBuilder *b)
 {
+    NP(NP_TEX_INIT);
     FIRST("nvnTextureInitialize");
     ensure_device();
     NvnTex rec;
@@ -4753,6 +5120,7 @@ static bool nvnTextureInitialize(NvnTex *t, const NvnTexBuilder *b)
     uint64_t hmb = live && !nocpu && !rec.cut ? tex_half(&rec) : 0;
     uint64_t up[NVN_TEX_CALLERS] = {0};
     game_callers(__builtin_frame_address(0), up, NVN_TEX_CALLERS);
+    np_tex_init(&rec);
     NvnCall c = {.op = NC_TEX_INIT,
                  .a = {0, 0, 0, (uint64_t)(uintptr_t)__builtin_return_address(0), hmb, 0},
                  .p = {&rec, up}};
@@ -4800,7 +5168,9 @@ uint64_t g_nvn_top_freed_bytes[NVN_TOP_KINDS];
 
 static void nvnTextureFinalize(NvnTex *t)
 {
+    NP(NP_TEX_FINI);
     if (t->magic == NVN_TEX_MAGIC) {
+        np_tex_fini(t);
         raw_drop(t, false);
         nocpu_pend_tex_gone(t, false);
         NvnCensus *k = nvn_census(t->pool);
@@ -5577,6 +5947,7 @@ static void register_tex(const NvnDescPool *tp, int id, const NvnTex *t, const N
 static void nvnTexturePoolRegisterTexture(const NvnDescPool *tp, int id, const NvnTex *t,
                                           const NvnView *v)
 {
+    NP(NP_REGISTER);
     FIRST("nvnTexturePoolRegisterTexture");
     register_tex(tp, id, t, v, false);
 }
@@ -5586,6 +5957,7 @@ volatile uint32_t g_nvn_first_image;
 static void nvnTexturePoolRegisterImage(const NvnDescPool *tp, int id, const NvnTex *t,
                                         const NvnView *v)
 {
+    NP(NP_REGISTER);
     FIRST("nvnTexturePoolRegisterImage");
     if (!g_nvn_first_image) {
         __atomic_store_n(&g_nvn_first_image, 1, __ATOMIC_RELEASE);
@@ -5624,6 +5996,7 @@ static void register_params(const NvnDescPool *sp, int id, const NvnSamplerParam
 
 static void nvnSamplerPoolRegisterSampler(const NvnDescPool *sp, int id, const NvnSampler *s)
 {
+    NP(NP_REGISTER);
     FIRST("nvnSamplerPoolRegisterSampler");
     register_params(sp, id, &s->p);
 }
@@ -5631,6 +6004,7 @@ static void nvnSamplerPoolRegisterSampler(const NvnDescPool *sp, int id, const N
 static void nvnSamplerPoolRegisterSamplerBuilder(const NvnDescPool *sp, int id,
                                                  const NvnSamplerBuilder *b)
 {
+    NP(NP_REGISTER);
     FIRST("nvnSamplerPoolRegisterSamplerBuilder");
     register_params(sp, id, &b->p);
 }
@@ -7371,6 +7745,9 @@ static void nvnQueuePresentTexture(NvnQueue *q, NvnWin *w, int idx)
     }
     frame_wait(fn);
     present_pace();
+    if (fn % NP_WINDOW == 0) {
+        np_report(fn);
+    }
 }
 
 /* --- command buffers ------------------------------------------------------------------------ */
@@ -7405,6 +7782,7 @@ static void nvnCommandBufferSetMemoryCallbackData(O2nNvnCmd *c, void *d)
 static void nvnCommandBufferAddCommandMemory(O2nNvnCmd *c, const NvnPool *p, int64_t off,
                                              size_t n)
 {
+    NP(NP_RECORD);
     if (p && off >= 0 && (uint64_t)off < p->size && (uint64_t)off + n > p->size) {
         /* A chunk that runs past the pool's end: a game engine may round
            every chunk up to 0x200 bytes, the pool's last one too (0x1c0
@@ -7441,17 +7819,20 @@ static void nvnCommandBufferAddCommandMemory(O2nNvnCmd *c, const NvnPool *p, int
 
 static void nvnCommandBufferAddControlMemory(O2nNvnCmd *c, void *m, size_t n)
 {
+    NP(NP_RECORD);
     o2n_nvn_cmd_add_control(c, m, n);
 }
 
 static void nvnCommandBufferBeginRecording(O2nNvnCmd *c)
 {
+    NP(NP_RECORD);
     ft_count(FT_REC_BEGIN);
     o2n_nvn_cmd_begin(c);
 }
 
 static uint64_t nvnCommandBufferEndRecording(O2nNvnCmd *c)
 {
+    NP(NP_RECORD);
     ft_count(FT_REC_END);
     uint64_t h = o2n_nvn_cmd_end(c);
     if (!h) {
@@ -7528,6 +7909,7 @@ static void nvnCommandBufferSetRenderTargets(O2nNvnCmd *c, int n, const NvnTex *
                                              const NvnView *const *cv, const NvnTex *dt,
                                              const NvnView *dv)
 {
+    NP(NP_STATE);
     if (n < 0 || n > 8) {
         n = n < 0 ? 0 : 8;
     }
@@ -7598,6 +7980,7 @@ static void viewport_seen(const float *v, uint64_t lr, const void *fp)
 
 static void nvnCommandBufferSetViewports(O2nNvnCmd *c, int first, int n, const float *v)
 {
+    NP(NP_STATE);
     if (first == 0 && n > 0) {
         viewport_seen(v, (uint64_t)(uintptr_t)__builtin_return_address(0),
                       __builtin_frame_address(0));
@@ -7607,6 +7990,7 @@ static void nvnCommandBufferSetViewports(O2nNvnCmd *c, int first, int n, const f
 
 static void nvnCommandBufferSetViewport(O2nNvnCmd *c, int x, int y, int w, int h)
 {
+    NP(NP_STATE);
     float v[4] = {(float)x, (float)y, (float)w, (float)h};
     viewport_seen(v, (uint64_t)(uintptr_t)__builtin_return_address(0),
                   __builtin_frame_address(0));
@@ -7615,28 +7999,33 @@ static void nvnCommandBufferSetViewport(O2nNvnCmd *c, int x, int y, int w, int h
 
 static void nvnCommandBufferSetDepthRanges(O2nNvnCmd *c, int first, int n, const float *r)
 {
+    NP(NP_STATE);
     put_floats(c, OP_DEPTH_RANGES, first, n, r, 2);
 }
 
 static void nvnCommandBufferSetDepthRange(O2nNvnCmd *c, float n_, float f)
 {
+    NP(NP_STATE);
     float r[2] = {n_, f};
     put_floats(c, OP_DEPTH_RANGES, 0, 1, r, 2);
 }
 
 static void nvnCommandBufferSetScissors(O2nNvnCmd *c, int first, int n, const int *r)
 {
+    NP(NP_STATE);
     put_floats(c, OP_SCISSORS, first, n, (const float *)r, 4);
 }
 
 static void nvnCommandBufferSetScissor(O2nNvnCmd *c, int x, int y, int w, int h)
 {
+    NP(NP_STATE);
     int r[4] = {x, y, w, h};
     put_floats(c, OP_SCISSORS, 0, 1, (const float *)r, 4);
 }
 
 static void nvnCommandBufferClearColor(O2nNvnCmd *c, int index, const float *rgba, int mask)
 {
+    NP(NP_STATE);
     RecClearColor *r = PUT(c, OP_CLEAR_COLOR, RecClearColor);
     if (!r) {
         return;
@@ -7649,6 +8038,7 @@ static void nvnCommandBufferClearColor(O2nNvnCmd *c, int index, const float *rgb
 static void nvnCommandBufferClearDepthStencil(O2nNvnCmd *c, float depth, uint32_t dmask,
                                               int stencil, int smask)
 {
+    NP(NP_STATE);
     RecClearDs *r = PUT(c, OP_CLEAR_DS, RecClearDs);
     if (!r) {
         return;
@@ -7661,6 +8051,7 @@ static void nvnCommandBufferClearDepthStencil(O2nNvnCmd *c, float depth, uint32_
 
 static void nvnCommandBufferBindProgram(O2nNvnCmd *c, const NvnProg *p, int stages)
 {
+    NP(NP_BIND);
     RecProgram *r = PUT(c, OP_PROGRAM, RecProgram);
     if (!r) {
         return;
@@ -7687,16 +8078,19 @@ static void put_buffer(O2nNvnCmd *c, uint32_t op, int st, int i, uint64_t a, siz
 
 static void nvnCommandBufferBindUniformBuffer(O2nNvnCmd *c, int st, int i, uint64_t a, size_t n)
 {
+    NP(NP_BIND);
     put_buffer(c, OP_UBO, st, i, a, n);
 }
 
 static void nvnCommandBufferBindStorageBuffer(O2nNvnCmd *c, int st, int i, uint64_t a, size_t n)
 {
+    NP(NP_BIND);
     put_buffer(c, OP_SSBO, st, i, a, n);
 }
 
 static void nvnCommandBufferBindVertexBuffer(O2nNvnCmd *c, int i, uint64_t a, size_t n)
 {
+    NP(NP_BIND);
     put_buffer(c, OP_VBUF, 0, i, a, n);
 }
 
@@ -7713,11 +8107,13 @@ static void put_handle(O2nNvnCmd *c, uint32_t op, int st, int i, uint64_t h)
 
 static void nvnCommandBufferBindTexture(O2nNvnCmd *c, int st, int i, uint64_t h)
 {
+    NP(NP_BIND);
     put_handle(c, OP_TEXTURE, st, i, h);
 }
 
 static void nvnCommandBufferBindImage(O2nNvnCmd *c, int st, int i, uint64_t h)
 {
+    NP(NP_BIND);
     put_handle(c, OP_IMAGE, st, i, h);
 }
 
@@ -7773,6 +8169,7 @@ static void push_const(O2nNvnCmd *c, uint16_t compute, uint64_t block, uint64_t 
 static void nvnCommandBufferPushGraphicsConstants(O2nNvnCmd *c, uint64_t block, uint64_t off,
                                                   uint64_t n, const void *data)
 {
+    NP(NP_PUSH);
     push_const(c, 0, block, off, n, data, false);
 }
 
@@ -7786,6 +8183,7 @@ static void nvnCommandBufferPushGraphicsConstantsDeferred(O2nNvnCmd *c, uint64_t
 static void nvnCommandBufferPushComputeConstants(O2nNvnCmd *c, uint64_t block, uint64_t off,
                                                  uint64_t n, const void *data)
 {
+    NP(NP_PUSH);
     push_const(c, 1, block, off, n, data, false);
 }
 
@@ -7799,42 +8197,50 @@ static void nvnCommandBufferPushComputeConstantsDeferred(O2nNvnCmd *c, uint64_t 
 static void nvnCommandBufferBindVertexAttribState(O2nNvnCmd *c, int n,
                                                   const NvnVertexAttribState *s)
 {
+    NP(NP_BIND);
     put_words(c, OP_VATTRIB, n, s, 1);
 }
 
 static void nvnCommandBufferBindVertexStreamState(O2nNvnCmd *c, int n,
                                                   const NvnVertexStreamState *s)
 {
+    NP(NP_BIND);
     put_words(c, OP_VSTREAM, n, s, 2);
 }
 
 static void nvnCommandBufferBindBlendState(O2nNvnCmd *c, const NvnBlendState *s)
 {
+    NP(NP_BIND);
     put_words(c, OP_BLEND, 1, s, 2);
 }
 
 static void nvnCommandBufferBindColorState(O2nNvnCmd *c, const NvnColorState *s)
 {
+    NP(NP_BIND);
     put_words(c, OP_COLOR, 1, s, 1);
 }
 
 static void nvnCommandBufferBindChannelMaskState(O2nNvnCmd *c, const NvnChannelMaskState *s)
 {
+    NP(NP_BIND);
     put_words(c, OP_CHMASK, 1, s, 1);
 }
 
 static void nvnCommandBufferBindDepthStencilState(O2nNvnCmd *c, const NvnDepthStencilState *s)
 {
+    NP(NP_BIND);
     put_words(c, OP_DEPTH_STENCIL, 1, s, 2);
 }
 
 static void nvnCommandBufferBindPolygonState(O2nNvnCmd *c, const NvnPolygonState *s)
 {
+    NP(NP_BIND);
     put_words(c, OP_POLYGON, 1, s, 1);
 }
 
 static void nvnCommandBufferBindMultisampleState(O2nNvnCmd *c, const NvnMultisampleState *s)
 {
+    NP(NP_BIND);
     put_words(c, OP_MULTISAMPLE, 1, s, 2);
 }
 
@@ -7858,11 +8264,13 @@ static void put_pool(O2nNvnCmd *c, uint32_t op, const NvnDescPool *dp)
 
 static void nvnCommandBufferSetTexturePool(O2nNvnCmd *c, const NvnDescPool *p)
 {
+    NP(NP_BIND);
     put_pool(c, OP_TEX_POOL, p);
 }
 
 static void nvnCommandBufferSetSamplerPool(O2nNvnCmd *c, const NvnDescPool *p)
 {
+    NP(NP_BIND);
     put_pool(c, OP_SAMP_POOL, p);
 }
 
@@ -7882,12 +8290,14 @@ static void put_draw(O2nNvnCmd *c, int pr, int first, int n, int bi, int inst)
 
 static void nvnCommandBufferDrawArrays(O2nNvnCmd *c, int pr, int first, int n)
 {
+    NP(NP_DRAW);
     put_draw(c, pr, first, n, 0, 1);
 }
 
 static void nvnCommandBufferDrawArraysInstanced(O2nNvnCmd *c, int pr, int first, int n, int bi,
                                                 int inst)
 {
+    NP(NP_DRAW);
     put_draw(c, pr, first, n, bi, inst);
 }
 
@@ -7948,18 +8358,21 @@ static void put_draw_idx(O2nNvnCmd *c, int pr, int it, int n, uint64_t ib, int b
 
 static void nvnCommandBufferDrawElements(O2nNvnCmd *c, int pr, int it, int n, uint64_t ib)
 {
+    NP(NP_DRAW);
     put_draw_idx(c, pr, it, n, ib, 0, 0, 1);
 }
 
 static void nvnCommandBufferDrawElementsBaseVertex(O2nNvnCmd *c, int pr, int it, int n,
                                                    uint64_t ib, int bv)
 {
+    NP(NP_DRAW);
     put_draw_idx(c, pr, it, n, ib, bv, 0, 1);
 }
 
 static void nvnCommandBufferDrawElementsInstanced(O2nNvnCmd *c, int pr, int it, int n,
                                                   uint64_t ib, int bv, int bi, int inst)
 {
+    NP(NP_DRAW);
     put_draw_idx(c, pr, it, n, ib, bv, bi, inst);
 }
 
@@ -7967,6 +8380,7 @@ static bool g_noted_ind, g_noted_ind_ib;
 
 static void nvnCommandBufferDrawArraysIndirect(O2nNvnCmd *c, int pr, uint64_t ind)
 {
+    NP(NP_DRAW);
     RecDrawIndirect *r = PUT(c, OP_DRAW_INDIRECT, RecDrawIndirect);
     if (r) {
         r->prim = (uint32_t)pr;
@@ -7979,6 +8393,7 @@ static void nvnCommandBufferDrawArraysIndirect(O2nNvnCmd *c, int pr, uint64_t in
 static void nvnCommandBufferDrawElementsIndirect(O2nNvnCmd *c, int pr, int it, uint64_t ib,
                                                  uint64_t ind)
 {
+    NP(NP_DRAW);
     RecDrawIndirect *r = PUT(c, OP_DRAW_IDX_INDIRECT, RecDrawIndirect);
     if (r) {
         r->prim = (uint32_t)pr;
@@ -7991,6 +8406,7 @@ static void nvnCommandBufferDrawElementsIndirect(O2nNvnCmd *c, int pr, int it, u
 
 static void nvnCommandBufferDispatchCompute(O2nNvnCmd *c, int x, int y, int z)
 {
+    NP(NP_DRAW);
     RecWords *r = o2n_nvn_cmd_put(c, OP_DISPATCH, 8 + 12);
     if (r) {
         r->n = 3;
@@ -8002,6 +8418,7 @@ static void nvnCommandBufferDispatchCompute(O2nNvnCmd *c, int x, int y, int z)
 
 static void nvnCommandBufferBarrier(O2nNvnCmd *c, int bits)
 {
+    NP(NP_STATE);
     RecWords *r = o2n_nvn_cmd_put(c, OP_BARRIER, 8 + 4);
     if (r) {
         r->n = 1;
@@ -8011,6 +8428,7 @@ static void nvnCommandBufferBarrier(O2nNvnCmd *c, int bits)
 
 static void nvnCommandBufferFenceSync(O2nNvnCmd *c, NvnSync *s, int cond, int flags)
 {
+    NP(NP_SYNC);
     (void)cond;
     (void)flags;
     uint32_t slot = sync_slot(s);
@@ -8029,6 +8447,7 @@ static void nvnCommandBufferFenceSync(O2nNvnCmd *c, NvnSync *s, int cond, int fl
 
 static void nvnCommandBufferWaitSync(O2nNvnCmd *c, const NvnSync *s)
 {
+    NP(NP_SYNC);
     uint32_t slot = sync_slot(s);
     /* A window texture's sync whose present may still wait for a swapchain
        image (gpu_present_wait = game): the replay cannot run that present in
@@ -8057,6 +8476,7 @@ static uint64_t t2b_bytes(const NvnTex *t, const NvnCopyRegion *rg, int64_t row,
 static void nvnCommandBufferCopyBufferToBuffer(O2nNvnCmd *c, uint64_t src, uint64_t dst, size_t n,
                                                int flags)
 {
+    NP(NP_STATE);
     static bool noted_src, noted_dst;
     src = game_buf_addr(src, n, "CopyBufferToBuffer source", &noted_src);
     dst = game_buf_addr(dst, n, "CopyBufferToBuffer destination", &noted_dst);
@@ -8194,6 +8614,7 @@ static void nvnCommandBufferCopyBufferToTexture(O2nNvnCmd *c, uint64_t src, cons
                                                 const NvnView *v, const NvnCopyRegion *rg,
                                                 int flags)
 {
+    NP(NP_STATE);
     static bool noted;
     const uint64_t game = src, n = t2b_bytes(t, rg, c->copy_row, c->copy_image);
     src = game_buf_addr(game, n, "CopyBufferToTexture source", &noted);
@@ -8284,12 +8705,14 @@ static void nvnCommandBufferCopyTextureToTexture(O2nNvnCmd *c, const NvnTex *s,
                                                  const NvnTex *d, const NvnView *dv,
                                                  const NvnCopyRegion *dr, int flags)
 {
+    NP(NP_STATE);
     t2t_put(c, s, sv, sr, d, dv, dr, flags, REC_T2T_COPY);
 }
 
 static void nvnCommandBufferCopyTextureToBuffer(O2nNvnCmd *c, const NvnTex *t, const NvnView *v,
                                                 const NvnCopyRegion *rg, uint64_t dst, int flags)
 {
+    NP(NP_STATE);
     uint64_t n = t2b_bytes(t, rg, c->copy_row, c->copy_image);
     static bool noted;
     dst = game_buf_addr(dst, n, "CopyTextureToBuffer destination", &noted);
@@ -8323,6 +8746,7 @@ static void put2(O2nNvnCmd *c, uint32_t op, uint32_t a, uint32_t b, uint32_t d)
 
 static void nvnCommandBufferSetPrimitiveRestart(O2nNvnCmd *c, uint32_t en, int idx)
 {
+    NP(NP_STATE);
     put2(c, OP_PRIM_RESTART, en, (uint32_t)idx, 0);
 }
 
@@ -8370,21 +8794,25 @@ static void nvnCommandBufferSetPolygonOffsetClamp(O2nNvnCmd *c, float fa, float 
 /* OP_STENCIL: words = {what (0 mask, 1 ref, 2 value mask), face, value} */
 static void nvnCommandBufferSetStencilMask(O2nNvnCmd *c, int face, int m)
 {
+    NP(NP_STATE);
     put2(c, OP_STENCIL, 0, (uint32_t)face, (uint32_t)m);
 }
 
 static void nvnCommandBufferSetStencilRef(O2nNvnCmd *c, int face, int v)
 {
+    NP(NP_STATE);
     put2(c, OP_STENCIL, 1, (uint32_t)face, (uint32_t)v);
 }
 
 static void nvnCommandBufferSetStencilValueMask(O2nNvnCmd *c, int face, int m)
 {
+    NP(NP_STATE);
     put2(c, OP_STENCIL, 2, (uint32_t)face, (uint32_t)m);
 }
 
 static void nvnCommandBufferReportCounter(O2nNvnCmd *c, int type, uint64_t addr)
 {
+    NP(NP_STATE);
     static bool noted;
     RecBuffer *r = PUT(c, OP_COUNTER, RecBuffer);
     if (r) {
@@ -8452,6 +8880,7 @@ typedef struct {
 static void nvnCommandBufferBindUniformBuffers(O2nNvnCmd *c, int st, int first, int n,
                                                const NvnBufferRange *r)
 {
+    NP(NP_BIND);
     for (int i = 0; r && i < n; i++) {
         put_buffer(c, OP_UBO, st, first + i, r[i].addr, (size_t)r[i].size);
     }
@@ -8460,6 +8889,7 @@ static void nvnCommandBufferBindUniformBuffers(O2nNvnCmd *c, int st, int first, 
 static void nvnCommandBufferBindStorageBuffers(O2nNvnCmd *c, int st, int first, int n,
                                                const NvnBufferRange *r)
 {
+    NP(NP_BIND);
     for (int i = 0; r && i < n; i++) {
         put_buffer(c, OP_SSBO, st, first + i, r[i].addr, (size_t)r[i].size);
     }
@@ -8468,6 +8898,7 @@ static void nvnCommandBufferBindStorageBuffers(O2nNvnCmd *c, int st, int first, 
 static void nvnCommandBufferBindVertexBuffers(O2nNvnCmd *c, int first, int n,
                                               const NvnBufferRange *r)
 {
+    NP(NP_BIND);
     for (int i = 0; r && i < n; i++) {
         put_buffer(c, OP_VBUF, 0, first + i, r[i].addr, (size_t)r[i].size);
     }
@@ -8475,6 +8906,7 @@ static void nvnCommandBufferBindVertexBuffers(O2nNvnCmd *c, int first, int n,
 
 static void nvnCommandBufferBindTextures(O2nNvnCmd *c, int st, int first, int n, const uint64_t *h)
 {
+    NP(NP_BIND);
     for (int i = 0; h && i < n; i++) {
         put_handle(c, OP_TEXTURE, st, first + i, h[i]);
     }
@@ -8609,6 +9041,7 @@ static void defer_snapshot(uint64_t handle)
 
 static void nvnCommandBufferBindImages(O2nNvnCmd *c, int st, int first, int n, const uint64_t *h)
 {
+    NP(NP_BIND);
     for (int i = 0; h && i < n; i++) {
         put_handle(c, OP_IMAGE, st, first + i, h[i]);
     }
@@ -8640,17 +9073,20 @@ static void nvnCommandBufferResumeTransformFeedback(O2nNvnCmd *c, uint64_t a)
    handles from those where the shader pairs them. */
 static void nvnCommandBufferBindSeparateTexture(O2nNvnCmd *c, int st, int i, uint64_t h)
 {
+    NP(NP_BIND);
     put_handle(c, OP_SEP_TEXTURE, st, i, h);
 }
 
 static void nvnCommandBufferBindSeparateSampler(O2nNvnCmd *c, int st, int i, uint64_t h)
 {
+    NP(NP_BIND);
     put_handle(c, OP_SEP_SAMPLER, st, i, h);
 }
 
 static void nvnCommandBufferBindSeparateTextures(O2nNvnCmd *c, int st, int first, int n,
                                                  const uint64_t *h)
 {
+    NP(NP_BIND);
     for (int i = 0; h && i < n; i++) {
         put_handle(c, OP_SEP_TEXTURE, st, first + i, h[i]);
     }
@@ -8659,6 +9095,7 @@ static void nvnCommandBufferBindSeparateTextures(O2nNvnCmd *c, int st, int first
 static void nvnCommandBufferBindSeparateSamplers(O2nNvnCmd *c, int st, int first, int n,
                                                  const uint64_t *h)
 {
+    NP(NP_BIND);
     for (int i = 0; h && i < n; i++) {
         put_handle(c, OP_SEP_SAMPLER, st, first + i, h[i]);
     }
@@ -8944,6 +9381,7 @@ static void nvnCommandBufferClearBuffer(O2nNvnCmd *c, uint64_t dst, size_t n, ui
 
 static void nvnCommandBufferDispatchComputeIndirect(O2nNvnCmd *c, uint64_t a)
 {
+    NP(NP_DRAW);
     static bool noted;
     RecBuffer *r = PUT(c, OP_DISPATCH_INDIRECT, RecBuffer);
     if (r) {
@@ -8971,6 +9409,7 @@ static void nvnCommandBufferReportValue(O2nNvnCmd *c, uint32_t value, uint64_t a
 static void nvnCommandBufferUpdateUniformBuffer(O2nNvnCmd *c, uint64_t ubo, size_t ubo_size,
                                                 int64_t off, size_t n, const void *data)
 {
+    NP(NP_PUSH);
     if (!data || off < 0 || ubo_size > 0x10000 || (uint64_t)off + n > ubo_size) {
         ONCE("NVN: a uniform buffer update outside its buffer (offset 0x%lx, 0x%lx bytes, "
              "buffer 0x%lx); skipped",

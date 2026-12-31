@@ -354,12 +354,16 @@ static void service_main(void *arg)
         uint64_t a[2];
         uint32_t seq;
         uint32_t op = o2n_gfx_peek(a, &seq);
+        uint64_t park = 0;
         if (op != O2N_GFX_OP_NONE && o2n_nvn_request_ready()) {
             o2n_gfx_serve_done(serve(op, a));
         } else if (op != O2N_GFX_OP_NONE && o2n_nvn_serve_early()) {
             /* answered */
         } else if (o2n_nvn_post_step()) {
             /* one queued call ran */
+        } else if (op != O2N_GFX_OP_NONE && (park = o2n_nvn_park_wait_ns()) != 0) {
+            (void)o2n_gfx_wait_bell(bell, park);
+            continue;
         } else if (op != O2N_GFX_OP_NONE) {
             o2n_gfx_serve_done(serve(op, a)); /* the queue ran dry meanwhile */
         } else if (o2n_nvn_presents_pending()) {

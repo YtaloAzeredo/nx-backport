@@ -92,6 +92,10 @@ the GPU and timing keys:
 |---|---|
 | `gpu_render_condition = on \| off` | the game's occlusion tests reach the GPU, so hidden objects are not drawn (default `on`) |
 | `gpu_gs_fold = on \| off` | geometry shaders that only copy a triangle into several layers, such as a shadow map's, run as plain draws, which is much faster (default `on`). It uses the list `shaders.gsfold` the shader build writes next to the pack |
+| `gpu_ubo_gather = on \| off \| alternate` | the words a shader stage reads from uniform buffer 0 for its texture handles and storage buffers are copied from the game's memory once for the stage, not one at a time for each binding (default `on`). `alternate` switches it at every frame pacing summary, to compare the replay times the summary lists |
+| `gpu_sync_park = on \| off \| alternate` | a sync wait the game hands to the graphics service thread (a sync a command buffer fences) waits there without holding the thread once its turn comes: the work queued after it is replayed and sent to the GPU meanwhile, and the wait is answered when the GPU passes the fence it had then, or when its time is up (default `on`). `off` holds the thread in the fence wait, as before. `alternate` switches it at every frame pacing summary, to compare the GPU gaps the summary lists |
+| `gpu_bind_cache = on \| off \| alternate` | a draw sends only the graphics bindings that changed since its queue last sent them (default `on`; with `on`, one frame in 8 sends all of them, to compare in the frame pacing summary). `alternate` switches it at every summary |
+| `gpu_target_barrier = on \| every \| off \| alternate` | the barrier the Switch 1 driver adds where the game drew and then binds other render targets with no barrier between (default `on`). `on` sends it just before the next work that may read those targets, and leaves it out when the same targets come back first or the game's own barrier covers the draws; `every` sends it at each such bind, as before; `alternate` switches it on and off at every frame pacing summary |
 | `present_pacing = on \| off` | the game starts its next frame later when it would only wait for the screen, so input shows up sooner (default `off`) |
 | `gpu_swapchain_images = game \| 2 \| 3 \| 4` | how many screen images the game gets (default `game`, its own count). Fewer means less input lag, and a late frame shows the last picture once more |
 | `nvn_command_min = 512 \| 1024 \| 2048 \| 4096 \| 8192` | the smallest piece of command memory the game asks for at a time (default `512`) |
@@ -171,6 +175,31 @@ old behaviour:
 ```
 caller_priority = current
 ```
+
+## Game threads on the console's core 3
+
+A Switch 1 application has cores 0 to 2, and Horizon's system services run
+on core 3. With `fourth_core = service` or `on`, the runtime's graphics
+thread runs there too. A profile can also let some of the game's threads
+use core 3, by how their names start:
+
+```
+core3_threads = AK, Foreground Worker
+```
+
+The names are separated by commas, at most 8 in all (several lines add
+up), each 1 to 31 characters. A thread whose name starts with one of them
+keeps its own priority and the cores it asked for, and gets core 3 as well,
+so it runs there whenever core 3 has nothing else to run. A thread the game
+keeps on a single core is left alone. With `fourth_core = off` the key does
+nothing. When core 3 was idle less than 5% of the time over 100 ms, the
+runtime takes it back from these threads for 20 ms, so the system's own
+threads on it get their turn. The game was told it has cores 0 to 2, so a
+game thread on core 3 that it did not pin to its own core 3 is told it runs
+on core 0.
+
+The log names each game thread when it starts, and every 5 seconds lists
+the threads the key moved, their CPU time and how idle core 3 was.
 
 ## Several updates
 

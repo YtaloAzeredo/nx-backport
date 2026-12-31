@@ -62,6 +62,36 @@ int o2n_s2audio_selftest(char *err, size_t errsz)
         none.slots != O2N_S2AUDIO_SLOTS_MIN || none.queued || none.fill || none.head) {
         return fail(err, errsz, "the slot count is not kept between its limits");
     }
+    o2n_s2audio_ring_init(&r, 2048);
+    if (r.slots < 4) {
+        return fail(err, errsz, "a 2048-frame stream gets fewer than 4 slots");
+    }
+    O2nS2Clock c;
+    o2n_s2audio_clock_init(&c);
+    for (uint32_t q = 0; q < 4; q++) {
+        o2n_s2audio_clock_sent(&c, 1000, q, 1024);
+    }
+    o2n_s2audio_clock_look(&c, 5000, 1);
+    o2n_s2audio_clock_look(&c, 5200, 0);
+    o2n_s2audio_clock_sent(&c, 8200, 0, 1024);
+    if (c.owed != 3104 || o2n_s2audio_clock_drop(&c, 1, 1024) ||
+        o2n_s2audio_clock_drop(&c, 3, 1024) != 1024 ||
+        o2n_s2audio_clock_drop(&c, 3, 4096) != 2080 || c.owed || c.dropped != 3104) {
+        return fail(err, errsz, "a stream that ran dry is not caught up to the clock");
+    }
+    o2n_s2audio_clock_sent(&c, 8200 + 1024 + 30000, 0, 1024);
+    if (c.owed || c.pauses != 1 || c.moved != 30000) {
+        return fail(err, errsz, "a pause is caught up instead of let go");
+    }
+    static const int16_t hush[2 * 1024];
+    O2nS2Onset on = {0};
+    for (int k = 0; k < 24; k++) {
+        o2n_s2audio_onset(&on, hush, 1024);
+    }
+    const int16_t pip[4] = {0, 0, 0, -300};
+    if (o2n_s2audio_onset(&on, pip, 2) != 2 || on.gap != 24577 || o2n_s2audio_onset(&on, pip, 2)) {
+        return fail(err, errsz, "a sound after half a second of quiet is not found once");
+    }
     if (!o2n_s2audio_format_ok(5, 2, 48000) || !o2n_s2audio_format_ok(2, 6, 48000) ||
         !o2n_s2audio_format_ok(5, 1, 48000) || !o2n_s2audio_format_ok(5, 8, 48000) ||
         o2n_s2audio_format_ok(5, 2, 44100) || o2n_s2audio_format_ok(3, 2, 48000) ||
@@ -116,6 +146,7 @@ int o2n_s2audio_selftest(char *err, size_t errsz)
         return fail(err, errsz, "another layout does not keep its first two channels");
     }
     O2N_INFO("selftest: output streams: ring slots sent in order and given back, formats "
-             "checked, samples to stereo 16-bit with gain, clamping and fold-down");
+             "checked, samples to stereo 16-bit with gain, clamping and fold-down, silence "
+             "caught up to the clock, a sound after quiet found");
     return 0;
 }

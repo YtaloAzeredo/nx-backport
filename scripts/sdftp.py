@@ -1063,7 +1063,9 @@ CHOICE_KEYS = (("gpu_serialize", ("off", "lists", "calls", "queues", "kick", "ow
                ("gpu_dry_fence", ("on", "off")),
                ("gpu_replay_rare", ("on", "off")),
                ("gpu_zcull", ("all", "main", "off")),
-               ("gpu_target_barrier", ("on", "off", "alternate")),
+               ("gpu_target_barrier", ("on", "off", "alternate", "every")),
+               ("gpu_ubo_gather", ("on", "off", "alternate")),
+               ("gpu_sync_park", ("on", "off", "alternate")),
                ("gpu_swapchain_images", ("game", "2", "3", "4")),
                ("gpu_readback", ("off", "on")),
                ("gpu_copy_check", ("off", "on")),
@@ -1131,6 +1133,25 @@ def read_spin_sleep(path):
     if v not in ("on", "off"):
         die("%s: spin_sleep must be on or off" % at)
     return v
+
+
+CORE3_NAMES_MAX = 8
+CORE3_NAME_LEN = 31
+
+
+def read_core3_threads(path):
+    names = []
+    for at, v in read_key_lines(path, "core3_threads"):
+        items = [w.strip() for w in v.split(",")]
+        if not all(items) or any(len(w) > CORE3_NAME_LEN or any(not " " <= c <= "~" for c in w)
+                                 for w in items):
+            die("%s: core3_threads takes thread name prefixes separated by commas, each 1 to "
+                "%d characters" % (at, CORE3_NAME_LEN))
+        names += items
+    if len(names) > CORE3_NAMES_MAX:
+        die("%s: core3_threads takes at most %d names in all, not %d" %
+            (path, CORE3_NAMES_MAX, len(names)))
+    return names
 
 
 def read_scene_fxaa(path, opts):
@@ -2155,6 +2176,11 @@ def ini_text(profile, exefs=None):
         info += ("# What of the game's process runs on the console's core 3\n"
                  "# (docs/profile.md).\nfourth_core = %s\n" % fc)
         print("game.ini: fourth_core = %s" % fc)
+    c3 = ", ".join(read_core3_threads(profile))
+    if c3:
+        info += ("# Game threads that may also run on the console's core 3\n"
+                 "# (docs/profile.md).\ncore3_threads = %s\n" % c3)
+        print("game.ini: core3_threads = %s" % c3)
     dumps = read_stall_dumps(profile)
     if dumps:
         info += "# Memory the stall report shows (include/o2n/peek.h).\n"

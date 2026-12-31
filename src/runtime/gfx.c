@@ -11,6 +11,7 @@
 #include "o2n/ipc.h"
 #include "o2n/log.h"
 #include "o2n/util.h"
+#include "o2n/waitword.h"
 
 /*
  * The SDK graphics functions the runtime replaces. Runs on game threads (see
@@ -66,25 +67,40 @@ static bool stuck(void)
 
 static int32_t boost_caller(void);
 
+static bool mb_give_up(void *ctx)
+{
+    (void)ctx;
+    return stuck();
+}
+
+static void mb_waiting(void *ctx)
+{
+    int32_t *boosted = ctx;
+    if (*boosted < 0) {
+        *boosted = boost_caller();
+    }
+}
+
+static void mb_wait(uint32_t *addr, uint32_t value, void *ctx)
+{
+    (void)ctx;
+    wait_while(addr, value);
+}
+
 /* lock() for the mailbox: gives up (false) once presenting is stuck. A
    caller that has to wait for it waits one priority step up, like one that
    waits for the answer (boost_caller); *boosted gets the priority to put
    back, or stays -1. */
 static bool lock_mailbox(uint32_t *l, int32_t *boosted)
 {
-    for (;;) {
-        if (stuck()) {
-            return false;
-        }
-        uint32_t free_ = 0;
-        if (__atomic_compare_exchange_n(l, &free_, 1, false, __ATOMIC_ACQUIRE,
-                                        __ATOMIC_RELAXED)) {
-            return true;
-        }
-        if (*boosted < 0) {
-            *boosted = boost_caller();
-        }
-        wait_while(l, 1);
+    O2nWwLockOps ops = {mb_give_up, mb_waiting, mb_wait, boosted};
+    return o2n_ww_lock(l, &ops);
+}
+
+static void unlock_mailbox(uint32_t *l)
+{
+    if (o2n_ww_unlock(l)) {
+        wake(l, 1);
     }
 }
 
@@ -103,6 +119,7 @@ typedef struct {
     uint32_t result;
     uint64_t arg[2];
     uint32_t seq; /* requests so far (o2n_gfx_peek) */
+    uint32_t sleeping;
 } Mailbox;
 
 static Mailbox g_mb __attribute__((aligned(64)));
@@ -112,11 +129,13 @@ static Mailbox g_mb __attribute__((aligned(64)));
    thread reads it before it looks for work and sleeps only while it is
    unchanged, so neither kind of wake-up can be lost. */
 static uint32_t g_bell __attribute__((aligned(64)));
+static uint32_t g_bell_sleep;
 
 static void ring_bell(void)
 {
-    __atomic_add_fetch(&g_bell, 1, __ATOMIC_SEQ_CST);
-    wake(&g_bell, -1);
+    if (o2n_ww_bump(&g_bell, &g_bell_sleep)) {
+        wake(&g_bell, -1);
+    }
 }
 
 /* How long a caller polls for the service thread's answer before it blocks. */
@@ -292,15 +311,19 @@ uint32_t o2n_gfx_call(uint32_t op, uint64_t arg0, uint64_t arg1, uint32_t timeou
             blocked = true;
             boosted = boost_caller();
         }
+        if (!o2n_ww_sleep_begin(&g_mb.sleeping, &g_mb.state, s)) {
+            continue;
+        }
         svcWaitForAddress(&g_mb.state, ArbitrationType_WaitIfEqual, (s32)s,
                           (s64)armTicksToNs(deadline - now));
     }
+    o2n_ww_sleep_end(&g_mb.sleeping);
     if (!g_own_prio) {
         unboost_caller(boosted);
     }
     uint32_t rc = g_mb.result;
     __atomic_store_n(&g_mb.state, MB_IDLE, __ATOMIC_RELAXED);
-    unlock(&g_mb.lock);
+    unlock_mailbox(&g_mb.lock);
     if (g_own_prio) {
         unboost_caller(boosted); /* once no other caller waits for it to run */
     }
@@ -347,11 +370,13 @@ uint32_t o2n_gfx_bell(void)
 
 bool o2n_gfx_wait_bell(uint32_t seen, uint64_t timeout_ns)
 {
-    if (__atomic_load_n(&g_bell, __ATOMIC_SEQ_CST) != seen) {
+    if (!o2n_ww_sleep_begin(&g_bell_sleep, &g_bell, seen)) {
+        o2n_ww_sleep_end(&g_bell_sleep);
         return true;
     }
     Result rc = svcWaitForAddress(&g_bell, ArbitrationType_WaitIfEqual, (s32)seen,
                                   timeout_ns == UINT64_MAX ? -1 : (s64)timeout_ns);
+    o2n_ww_sleep_end(&g_bell_sleep);
     return rc != RC_TIMED_OUT;
 }
 
@@ -369,8 +394,9 @@ uint32_t o2n_gfx_peek(uint64_t arg[2], uint32_t *seq)
 void o2n_gfx_serve_done(uint32_t result)
 {
     g_mb.result = result;
-    __atomic_store_n(&g_mb.state, MB_DONE, __ATOMIC_RELEASE);
-    wake(&g_mb.state, -1);
+    if (o2n_ww_publish(&g_mb.state, MB_DONE, &g_mb.sleeping)) {
+        wake(&g_mb.state, -1);
+    }
 }
 
 /* --- first-call log -------------------------------------------------------- */

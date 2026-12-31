@@ -69,6 +69,7 @@ include("${O2N_ROOT}/src/borealis_notify/notification_manager.cmake")
 # --- the shared C code (settings, game.ini, dump discovery) ----------------
 add_library(o2n_common STATIC
     ${O2N_ROOT}/src/common/config.c
+    ${O2N_ROOT}/src/common/core3.c
     ${O2N_ROOT}/src/common/settings_model.c
     ${O2N_ROOT}/src/common/pgate.c
     ${O2N_ROOT}/src/common/upscale.c

@@ -1,4 +1,5 @@
 using Ryujinx.Graphics.Shader.IntermediateRepresentation;
+using System;
 
 using static Ryujinx.Graphics.Shader.IntermediateRepresentation.OperandHelper;
 
@@ -7,6 +8,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
     static class Simplification
     {
         private const int AllOnes = ~0;
+        private const int MaxBoundDepth = 4;
 
         public static void RunPass(Operation operation)
         {
@@ -40,12 +42,20 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     TryEliminateCompareEqual(operation);
                     break;
 
+                case Instruction.CompareLessU32:
+                    TryEliminateCompareLessU32(operation);
+                    break;
+
                 case Instruction.ConditionalSelect:
                     TryEliminateConditionalSelect(operation);
                     break;
 
                 case Instruction.Divide:
                     TryEliminateBinaryOpY(operation, 1);
+                    break;
+
+                case Instruction.MinimumU32:
+                    TryEliminateMinimumU32(operation);
                     break;
 
                 case Instruction.Multiply:
@@ -55,6 +65,9 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 case Instruction.ShiftLeft:
                 case Instruction.ShiftRightS32:
                 case Instruction.ShiftRightU32:
+                    TryEliminateShift(operation);
+                    break;
+
                 case Instruction.Subtract:
                     TryEliminateBinaryOpY(operation, 0);
                     break;
@@ -273,6 +286,8 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
             if (cond.Type != OperandType.Constant)
             {
+                TryEliminateSelectOfSameValue(operation);
+
                 return;
             }
 
@@ -283,6 +298,106 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             Operand source = operation.GetSource(srcIndex);
 
             operation.TurnIntoCopy(source);
+        }
+
+        private static void TryEliminateSelectOfSameValue(Operation operation)
+        {
+            Operand cond = operation.GetSource(0);
+            Operand x = operation.GetSource(1);
+            Operand y = operation.GetSource(2);
+
+            if (IsSameValue(x, y))
+            {
+                operation.TurnIntoCopy(x);
+            }
+            else if (cond.AsgOp is Operation { Inst: Instruction.CompareEqual } test &&
+                     y.AsgOp is Operation { Inst: Instruction.ShiftLeft or Instruction.ShiftRightS32 or Instruction.ShiftRightU32 } shift &&
+                     IsSameValue(shift.GetSource(0), x) &&
+                     IsZeroTestOf(test, shift.GetSource(1)))
+            {
+                operation.TurnIntoCopy(y);
+            }
+        }
+
+        private static bool IsZeroTestOf(Operation test, Operand value)
+        {
+            Operand a = test.GetSource(0);
+            Operand b = test.GetSource(1);
+
+            return (IsConstEqual(b, 0) && IsSameValue(a, value)) || (IsConstEqual(a, 0) && IsSameValue(b, value));
+        }
+
+        private static void TryEliminateShift(Operation operation)
+        {
+            if (IsConstEqual(operation.GetSource(0), 0))
+            {
+                operation.TurnIntoCopy(Const(0));
+            }
+            else
+            {
+                TryEliminateBinaryOpY(operation, 0);
+            }
+        }
+
+        private static void TryEliminateMinimumU32(Operation operation)
+        {
+            Operand x = operation.GetSource(0);
+            Operand y = operation.GetSource(1);
+
+            if (y.Type == OperandType.Constant && UpperBound(x, 0) <= (uint)y.Value)
+            {
+                operation.TurnIntoCopy(x);
+            }
+            else if (x.Type == OperandType.Constant && UpperBound(y, 0) <= (uint)x.Value)
+            {
+                operation.TurnIntoCopy(y);
+            }
+        }
+
+        private static void TryEliminateCompareLessU32(Operation operation)
+        {
+            Operand x = operation.GetSource(0);
+            Operand y = operation.GetSource(1);
+
+            if (y.Type == OperandType.Constant && UpperBound(x, 0) < (uint)y.Value)
+            {
+                operation.TurnIntoCopy(Const(IrConsts.True));
+            }
+        }
+
+        private static uint UpperBound(Operand operand, int depth)
+        {
+            if (operand.Type == OperandType.Constant)
+            {
+                return (uint)operand.Value;
+            }
+
+            if (depth >= MaxBoundDepth || operand.AsgOp is not Operation op)
+            {
+                return uint.MaxValue;
+            }
+
+            switch (op.Inst)
+            {
+                case Instruction.BitwiseAnd:
+                case Instruction.MinimumU32:
+                    return Math.Min(UpperBound(op.GetSource(0), depth + 1), UpperBound(op.GetSource(1), depth + 1));
+
+                case Instruction.ShiftRightU32:
+                    if (op.GetSource(1).Type == OperandType.Constant)
+                    {
+                        return UpperBound(op.GetSource(0), depth + 1) >> (op.GetSource(1).Value & 31);
+                    }
+
+                    break;
+            }
+
+            return uint.MaxValue;
+        }
+
+        private static bool IsSameValue(Operand a, Operand b)
+        {
+            return a == b || (a.Type == OperandType.Constant && b.Type == OperandType.Constant && a.Value == b.Value);
         }
 
         private static bool IsConstEqual(Operand operand, int comparand)

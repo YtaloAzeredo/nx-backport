@@ -180,6 +180,14 @@ Marked `Ounce2NX:` in the code.
   indices passes the texture index and sampler index before the mip level.
   The GLSL generator consumes both indices before reading the mip level,
   which previously ran past the two entries in the operand type table.
+- `Translation/Optimizations/Simplification.cs`: `MinimumU32` and an
+  unsigned `<` against a constant go when the other operand is known to be
+  smaller (a constant, an `&` or `MinimumU32` with a constant, a shift right
+  by a constant); a shift of zero is zero, a select of two equal values is
+  that value, and `s == 0 ? a : a << s` is `a << s`. A `SHF` with one word
+  zero and a shift already masked to 0..31 (how UE5 indexes its instance
+  data) was a 64-bit funnel with a clamp and three selects, which Mesa turns
+  into branches; it is one shift now.
 
 ## How it is used
 

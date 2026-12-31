@@ -18,6 +18,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "o2n/core3.h"
 #include "o2n/cpuload.h"
 #include "o2n/dump.h"
 
@@ -165,6 +166,9 @@ int32_t o2n_gate_own_priority(uint64_t *tid);
 /* The game core number a thread asked for when the gate folded it (3 and
    up), or -1: its console cores are the ones it asked for. */
 int32_t o2n_gate_vcore_of(uint64_t tid);
+void o2n_gate_core3_setup(int32_t name_offset, const O2nCore3Names *listed);
+void o2n_gate_core3_tick(void);
+void o2n_gate_core3_status(bool final);
 /* Game yields (SleepThread 0, -1, -2) and timed sleeps the gate passed on,
    and the time the timed sleeps asked for, in ns; all only grow. */
 typedef struct {

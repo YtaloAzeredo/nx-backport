@@ -100,6 +100,13 @@
       "rule": [
         {"glsl": "imageAtomic"}
       ]
+    },
+    {
+      "id": "cdb4dd248191fb5a",
+      "what": "loads from one storage buffer in a block whose addresses differ by a constant (the words of one guest LDG.64 or LDG.128, data[(x + 4) >> 2] and data[i + 1]) share one 64-bit address and carry the difference in the LDG offset: each word had its own and, add with carry and add; every other shader compiles as before",
+      "rule": [
+        {"glsl": "std[0-9]+\\) buffer"}
+      ]
     }
   ]
 }

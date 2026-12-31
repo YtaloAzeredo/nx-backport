@@ -978,6 +978,9 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
     gi->read_low_memory_mib = 0;
     gi->memory_wait_wake = false;
     gi->gs_fold = O2N_GS_FOLD_ON;
+    gi->ubo_gather = O2N_UBO_GATHER_ON;
+    gi->sync_park = O2N_SYNC_PARK_ON;
+    gi->bind_cache = O2N_BIND_CACHE_ON;
     gi->caller_prio_own = 1;
     gi->spin_sleep = 1;
     FILE *f = fopen(path, "r");
@@ -1456,6 +1459,10 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
             } else if (!gi->fourth_core_bad_line) {
                 gi->fourth_core_bad_line = lineno;
             }
+        } else if (strcmp(key, "core3_threads") == 0) {
+            if (!o2n_core3_add(&gi->core3_threads, val) && !gi->core3_threads_bad_line) {
+                gi->core3_threads_bad_line = lineno;
+            }
         } else if (strcmp(key, "gpu_passthrough_test") == 0) {
             static const char *const k_pt[] = {"off", "on"};
             int i2 = lookup(val, k_pt, 2);
@@ -1529,12 +1536,28 @@ bool o2n_game_info_load(O2nGameInfo *gi, const char *path)
                 gi->zcull_bad_line = lineno;
             }
         } else if (strcmp(key, "gpu_target_barrier") == 0) {
-            static const char *const k_tb[] = {"on", "off", "alternate"};
-            int i2 = lookup(val, k_tb, 3);
+            static const char *const k_tb[] = {"on", "off", "alternate", "every"};
+            int i2 = lookup(val, k_tb, 4);
             if (i2 >= 0) {
                 gi->target_barrier = (uint32_t)i2;
             } else if (!gi->target_barrier_bad_line) {
                 gi->target_barrier_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_sync_park") == 0) {
+            static const char *const k_sp[] = {"off", "on", "alternate"};
+            int i2 = lookup(val, k_sp, 3);
+            if (i2 >= 0) {
+                gi->sync_park = (uint32_t)i2;
+            } else if (!gi->sync_park_bad_line) {
+                gi->sync_park_bad_line = lineno;
+            }
+        } else if (strcmp(key, "gpu_ubo_gather") == 0) {
+            static const char *const k_ug[] = {"off", "on", "alternate"};
+            int i2 = lookup(val, k_ug, 3);
+            if (i2 >= 0) {
+                gi->ubo_gather = (uint32_t)i2;
+            } else if (!gi->ubo_gather_bad_line) {
+                gi->ubo_gather_bad_line = lineno;
             }
         } else if (strcmp(key, "gpu_l2_wait") == 0) {
             static const char *const k_l2w[] = {"off", "barriers", "lists"};

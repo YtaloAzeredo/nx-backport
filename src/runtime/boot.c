@@ -126,6 +126,7 @@ static uint32_t g_probe_n, g_gate_slot = O2N_PROBE_SLOTS, g_load_slot = O2N_PROB
 static uint32_t g_steps_slot = O2N_PROBE_SLOTS;
 /* Runtime address of the SDK's vibration "Nx compatible" flag, 0 if none. */
 static uint64_t g_vib_flag;
+static int32_t g_thread_name_off = -1;
 static O2nGameBoot g_game_boot;
 
 static const char *const k_stop_names[] = {"none",       "exit",    "break",
@@ -478,6 +479,21 @@ static uint64_t find_sym(const char *name, bool object)
         }
     }
     return 0;
+}
+
+static int32_t thread_name_offset(void)
+{
+    for (uint32_t m = 0; m < g_b.lay.count; m++) {
+        const O2nModuleLayout *ml = &g_b.lay.mod[m];
+        const uint8_t *img = (const uint8_t *)(uintptr_t)(g_b.src + ml->offset);
+        uint64_t off = o2n_hook_find(img, ml->size, &ml->hdr, O2N_SDK_THREAD_NAME_POINTER);
+        uint32_t code[4];
+        if (off && off + sizeof(code) <= ml->size) {
+            memcpy(code, img + off, sizeof(code));
+            return o2n_core3_name_offset(code, 4);
+        }
+    }
+    return -1;
 }
 
 /* The nn::codec video decoder (vdec.c): whether the game defines every
@@ -1241,6 +1257,7 @@ static void supervise(Handle game_thread)
             }
             o2n_commit_log_status(false);
             o2n_gate_phys_status(false);
+            o2n_gate_core3_status(false);
             o2n_romfs_io_low_memory_status();
             o2n_reclaim_log_status(false);
             o2n_zram_log_status(false);
@@ -1313,6 +1330,7 @@ static void supervise(Handle game_thread)
     }
     o2n_commit_log_status(true);
     o2n_gate_phys_status(true);
+    o2n_gate_core3_status(true);
     o2n_romfs_io_low_memory_status();
     o2n_romfs_io_log_order();
     o2n_stall_final();
@@ -1836,6 +1854,12 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         FAIL("%s line %u: fourth_core must be off, on or service", O2N_GAME_INFO_NAME,
              gi->fourth_core_bad_line);
     }
+    if (gi->core3_threads_bad_line) {
+        FAIL("%s line %u: core3_threads takes thread name prefixes separated by commas, at most "
+             "%u in all, each 1 to %u characters",
+             O2N_GAME_INFO_NAME, gi->core3_threads_bad_line, O2N_CORE3_NAMES_MAX,
+             O2N_CORE3_NAME_LEN - 1);
+    }
     if (gi->serialize_bad_line) {
         FAIL("%s line %u: gpu_serialize must be off, lists, calls, queues, kick or own", O2N_GAME_INFO_NAME,
              gi->serialize_bad_line);
@@ -1844,9 +1868,17 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
         FAIL("%s line %u: gpu_zcull must be all, main or off", O2N_GAME_INFO_NAME,
              gi->zcull_bad_line);
     }
+    if (gi->ubo_gather_bad_line) {
+        FAIL("%s line %u: gpu_ubo_gather must be off, on or alternate", O2N_GAME_INFO_NAME,
+             gi->ubo_gather_bad_line);
+    }
+    if (gi->sync_park_bad_line) {
+        FAIL("%s line %u: gpu_sync_park must be off, on or alternate", O2N_GAME_INFO_NAME,
+             gi->sync_park_bad_line);
+    }
     if (gi->target_barrier_bad_line) {
-        FAIL("%s line %u: gpu_target_barrier must be on, off or alternate", O2N_GAME_INFO_NAME,
-             gi->target_barrier_bad_line);
+        FAIL("%s line %u: gpu_target_barrier must be on, off, alternate or every",
+             O2N_GAME_INFO_NAME, gi->target_barrier_bad_line);
     }
     if (gi->l2_wait_bad_line) {
         FAIL("%s line %u: gpu_l2_wait must be off, barriers or lists", O2N_GAME_INFO_NAME,
@@ -2116,6 +2148,7 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                               find_sym(O2N_S2_NIFM_CONVERT_V1, false)};
             o2n_s2_nifm_set_sdk(&nifm);
             o2n_gfx_set_attach_event(find_sym(O2N_SDK_ATTACH_EVENT, false));
+            g_thread_name_off = thread_name_offset();
             uint64_t audio[O2N_S2AUDIO_SDK_COUNT];
             for (uint32_t k = 0; k < O2N_S2AUDIO_SDK_COUNT; k++) {
                 audio[k] = find_sym(g_o2n_s2audio_sdk_names[k], false);
@@ -2839,12 +2872,36 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                                         "queue gets a fence but no wait"
                                       : "for the queue's own earlier work before each list");
     }
+    o2n_nvn_set_sync_park(gi->sync_park);
+    if (gi->sync_park != O2N_SYNC_PARK_ON) {
+        O2N_INFO("%s: gpu_sync_park %s: %s", O2N_GAME_INFO_NAME,
+                 gi->sync_park == O2N_SYNC_PARK_OFF ? "off" : "alternate",
+                 gi->sync_park == O2N_SYNC_PARK_OFF
+                     ? "a sync wait in its turn holds the graphics service thread until the "
+                       "GPU passes its fence or its time is up"
+                     : "sync waits in their turn let later queued work run while they wait, on "
+                       "and off at every frame pacing summary");
+    }
+    o2n_nvn_set_ubo_gather(gi->ubo_gather);
+    if (gi->ubo_gather != O2N_UBO_GATHER_ON) {
+        O2N_INFO("%s: gpu_ubo_gather %s: %s", O2N_GAME_INFO_NAME,
+                 gi->ubo_gather == O2N_UBO_GATHER_OFF ? "off" : "alternate",
+                 gi->ubo_gather == O2N_UBO_GATHER_OFF
+                     ? "each texture handle and storage buffer a shader reads from uniform "
+                       "buffer 0 is read from the game's memory on its own"
+                     : "the uniform buffer 0 words of a stage's texture handles and storage "
+                       "buffers are copied once a stage, on and off at every frame pacing "
+                       "summary");
+    }
     if (gi->target_barrier) {
         o2n_nvn_set_target_barrier(gi->target_barrier);
         O2N_INFO("%s: gpu_target_barrier: %s", O2N_GAME_INFO_NAME,
                  gi->target_barrier == O2N_TARGET_BARRIER_ALTERNATE
                      ? "alternate (the barrier at a change of render targets the game put none "
                        "before goes on and off at every frame pacing summary)"
+                 : gi->target_barrier == O2N_TARGET_BARRIER_EVERY
+                     ? "every (the barrier at each change of render targets after a draw the "
+                       "game put none after, sent at the bind)"
                      : "off (no barrier at a change of render targets the game put none before)");
     }
     if (gi->zcull) {
@@ -2955,6 +3012,37 @@ int o2n_boot(const O2nConfig *cfg, const O2nGameInfo *gi, const char *game,
                        "core 3 run on the console's core 3, beside the system's services"
                      : "the graphics service thread runs on the console's core 3, beside the "
                        "system's services");
+    }
+    {
+        const O2nCore3Names *c3 = &gi->core3_threads;
+        bool use = c3->n && g_o2n_gate.service3 && g_thread_name_off > 0;
+        o2n_gate_core3_setup(g_thread_name_off, use ? c3 : NULL);
+        if (g_thread_name_off <= 0) {
+            O2N_INFO("thread names: the SDK's nn::os::GetThreadNamePointer was not found or has "
+                     "an unknown form, so game threads are not logged by name");
+        }
+        if (c3->n) {
+            char names[O2N_CORE3_NAMES_MAX * (O2N_CORE3_NAME_LEN + 2)];
+            size_t len = 0;
+            for (uint32_t i = 0; i < c3->n && len < sizeof(names); i++) {
+                len += (size_t)snprintf(names + len, sizeof(names) - len, "%s%s",
+                                        i ? ", " : "", c3->name[i]);
+            }
+            if (use) {
+                O2N_INFO("%s: core3_threads %s: game threads whose names start so may also run "
+                         "on the console's core 3, at their own priorities; it is taken back "
+                         "from them for %u ms when it was idle less than %u%% of %u ms",
+                         O2N_GAME_INFO_NAME, names,
+                         (unsigned)(O2N_CORE3_BACK_NS / 1000000ull), O2N_CORE3_IDLE_MIN_PCT,
+                         (unsigned)(O2N_CORE3_WINDOW_NS / 1000000ull));
+            } else {
+                O2N_INFO("%s: core3_threads %s: no thread moves: %s", O2N_GAME_INFO_NAME, names,
+                         !g_o2n_gate.service3
+                             ? "fourth_core is off, or this title's NPDM allows cores 0 to 2 "
+                               "only"
+                             : "thread names cannot be read");
+            }
+        }
     }
     for (uint32_t m = 0; m < g_b.lay.count && m < O2N_GATE_MAX_MODULES; m++) {
         O2nGateModule *gm = &g_o2n_gate.modules[g_o2n_gate.module_count++];
